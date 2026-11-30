@@ -51,7 +51,7 @@ pub(crate) async fn authorize(id: &str, uuid: &[u8], pk: &[u8]) -> Decision {
     let uuid = base64::encode(uuid);
     let pk = base64::encode(pk);
     match hbb_common::tokio::task::spawn_blocking(move || {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::internal_http::client_builder()
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|err| err.to_string())?;

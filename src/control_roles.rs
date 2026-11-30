@@ -55,7 +55,7 @@ async fn request(device_id: &str)->Result<Option<u64>,String>{
     }
     let device_id=device_id.to_owned();
     let body=tokio::task::spawn_blocking(move||{
-        let client=reqwest::blocking::Client::builder()
+        let client=crate::internal_http::client_builder()
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|err|err.to_string())?;

@@ -101,9 +101,7 @@ fn parse_feed(body: &str) -> Result<RelayPolicy, String> {
             countries,
         });
     }
-    result
-        .nodes
-        .sort_by(|a, b| a.priority.cmp(&b.priority).then(a.address.cmp(&b.address)));
+    result.nodes.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.address.cmp(&b.address)));
     Ok(result)
 }
 
@@ -121,7 +119,7 @@ pub(crate) async fn fetch() -> Result<Option<RelayPolicy>, String> {
         return Err("RUSTDESK_API_INTERNAL_KEY is required for relay synchronization".to_owned());
     }
     let body = hbb_common::tokio::task::spawn_blocking(move || {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::internal_http::client_builder()
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|err| err.to_string())?;

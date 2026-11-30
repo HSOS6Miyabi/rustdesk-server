@@ -48,7 +48,7 @@ pub(crate) async fn permitted(device_id: &str, raw_token: &str) -> bool {
     let device_id = device_id.to_owned();
     let token = raw_token.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::internal_http::client_builder()
             .timeout(Duration::from_secs(4))
             .build()
             .map_err(|err| err.to_string())?;

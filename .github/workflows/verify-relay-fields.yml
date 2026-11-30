@@ -1,0 +1,100 @@
+name: Verify relay forwarding changes
+on:
+  push:
+    branches: [forapi]
+    paths: ['.github/workflows/verify-relay-fields.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dc014ca064ed35c1eccabd390d0fe0e27fdc76b7
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess, json, hashlib
+          files={}
+          def change(path,old,new):
+              s=files.get(path,Path(path).read_text()); assert s.count(old)==1,(path,old[:80]);files[path]=s.replace(old,new)
+          p='src/control_roles.rs'
+          change(p,'async fn for_device(device_id:&str)->Option<u64>{','async fn for_device(device_id:&str)->Result<Option<u64>,String>{')
+          change(p,'if !configured()||device_id.is_empty()||device_id.len()>253 {\n        return None;','if !configured() { return Ok(None); }\n    if device_id.is_empty() || device_id.len()>253 {\n        return Err("invalid control role target".to_owned());')
+          change(p,'return *result;','return Ok(*result);')
+          change(p,'            result\n        }\n        Err(err)=>{\n            log::warn!("Unable to retrieve control role for {}: {}",device_id,err);\n            None\n        }','            Ok(result)\n        }\n        Err(err)=>{\n            log::warn!("Unable to retrieve control role for {}: {}",device_id,err);\n            Err(err)\n        }')
+          p='src/rendezvous_server.rs'
+          i=Path(p).read_text().index('if let Err(err) = validate_relay_uuid(&rf.uuid)'); s=Path(p).read_text(); a=s.index('                    // there maybe several attempt',i); b=s.index('                        let mut msg_out = RendezvousMessage::new();',a)
+          change(p,s[a:b],'''                    if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                                  rf.control_permissions = match control_roles::for_device(&rf.id).await {
+                                      Ok(Some(bits)) => MessageField::some(ControlPermissions {
+                                          permissions: bits,
+                                          ..Default::default()
+                                      }),
+                                      Ok(None) => MessageField::none(),
+                                      Err(_) => return false,
+                                  };
+                                  rf.token.clear();
+                                  if let Some(sink) = sink.take() {
+                                      self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                                  }
+          '''.replace('\n          ','\n'))
+          change(p,'let control_permissions = match control_roles::for_device(&id).await {\n                Some(bits)', 'let control_permissions = match control_roles::for_device(&id).await {\n                Ok(Some(bits))')
+          a=files[p].index('let control_permissions = match control_roles::for_device(&id)'); old='                None => MessageField::none(),\n            };'; pos=files[p].index(old,a)
+          files[p]=files[p][:pos]+'''                Ok(None) => MessageField::none(),
+                          Err(_) => {
+                              let mut reply = RendezvousMessage::new();
+                              reply.set_punch_hole_response(PunchHoleResponse {
+                                  other_failure: "Control permissions are temporarily unavailable.".to_owned(),
+                                  ..Default::default()
+                              });
+                              return Ok((reply, None));
+                          }
+                      };'''.replace('\n          ','\n')+files[p][pos+len(old):]
+          p='scripts/test_strict_combination.py'
+          change(p,'    unavailable = False\n','    unavailable = False\n    role_status = 200\n    role_assigned = True\n')
+          change(p,'        self.send_data(200, {\n            "assigned": True, "permissions": PERMISSIONS, "source": "device",','        self.send_data(self.role_status, {\n            "assigned": self.role_assigned, "permissions": PERMISSIONS if self.role_assigned else 0, "source": "device",')
+          change(p,'text_field(8, token)\n','text_field(8, token) + raw_field(9, integer_field(1, 2))\n')
+          old='                        require_permissions(forwarded, 9, PERMISSIONS)'
+          change(p,old,old+'''
+                                  if 8 in forwarded:
+                                      raise AssertionError("relay forwarded the caller session token")
+                                  IntegrationAPI.role_assigned = False
+                                  websocket_request(port, 18, relay(VALID_JWT))
+                                  forwarded = recv_registered_target(receiver, 18)
+                                  require_permissions(forwarded, 9, None)
+                                  if 8 in forwarded:
+                                      raise AssertionError("relay forwarded a token without a role assignment")
+                                  IntegrationAPI.role_status = 503
+                                  for tag, body in [(8, punch(VALID_JWT)), (18, relay(VALID_JWT))]:
+                                      websocket_request(port, tag, body, denied=True)
+                                      must_not_forward(receiver)
+                                  IntegrationAPI.role_status = 200
+                                  IntegrationAPI.role_assigned = True
+                                  websocket_request(port, 18, relay(VALID_JWT))
+                                  require_permissions(recv_registered_target(receiver, 18), 9, PERMISSIONS)
+          '''.replace('\n          ','\n').rstrip())
+          p='docs/environment-variables.md'
+          old='未分配角色时，客户端继续使用自己的权限设置。'
+          change(p,old,old+'启用控制角色查询后，如果没有有效的缓存且 API 查询失败，hbbs 会拒绝本次连接。API 恢复后，客户端可以重新连接。中继请求中的账户令牌仅供 hbbs 验证，转发给被控端的权限由 hbbs 根据角色查询结果填写。')
+          p='docs/environment-variables.md'; old='跨服务器通信建议使用 HTTPS 或可信任的内部网络。';change(p,old,old+'设备登记、连接授权、控制角色和中继节点同步接口均应配置最终地址。hbbs 不跟随这些接口返回的 HTTP 重定向。')
+          def api(endpoint,data):
+              return json.loads(subprocess.check_output(['gh','api','-X','POST','repos/'+os.environ['GITHUB_REPOSITORY']+'/git/'+endpoint,'--input','-'],input=json.dumps(data).encode()))
+          tree=[]
+          for name,s in files.items():
+              b=s.encode(); oid=hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest();Path(name).write_text(s)
+              if name.endswith('.py'): compile(s, name, 'exec')
+              assert api('blobs',{'content':s,'encoding':'utf-8'})['sha']==oid
+              mode=subprocess.check_output(['git','ls-files','-s',name]).decode().split()[0]
+              tree.append({'path':name,'mode':mode,'type':'blob','sha':oid})
+          subprocess.run(['git','diff','--check'],check=True)
+          base=subprocess.check_output(['git','rev-parse','HEAD^{tree}']).decode().strip()
+          tree_sha=api('trees',{'base_tree':base,'tree':tree})['sha'];print('VERIFIED_TREE='+tree_sha)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'w') as f:f.write('Reviewed source tree: `'+tree_sha+'`\n')
+          PY

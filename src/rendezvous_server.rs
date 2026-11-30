@@ -156,6 +156,17 @@ impl WebRtcIceRoute {
 const MAX_RELAY_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
+fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRelay {
+    RequestRelay {
+        socket_addr: AddrMangle::encode(addr).into(),
+        token: Default::default(),
+        // The peer expects permission overrides and audit context to come from the server.
+        control_permissions: MessageField::none(),
+        controlled_context: MessageField::none(),
+        ..request
+    }
+}
+
 fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
     if value.is_empty()
         || value.len() > MAX_RELAY_UUID_LEN
@@ -732,7 +743,7 @@ impl RendezvousServer {
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     if !connection_access::permitted(&rf.id, &rf.token).await {
                         log::warn!("Reject relay connection to {} from {}",rf.id,addr);
                         return false;
@@ -750,6 +761,7 @@ impl RendezvousServer {
                         return false;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        let mut rf = relay_request_for_peer(rf, addr);
                         rf.control_permissions = match control_roles::for_device(&rf.id).await {
                             Ok(Some(bits)) => MessageField::some(ControlPermissions {
                                 permissions: bits,
@@ -758,12 +770,10 @@ impl RendezvousServer {
                             Ok(None) => MessageField::none(),
                             Err(_) => return false,
                         };
-                        rf.token.clear();
                         if let Some(sink) = sink.take() {
                             self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                         }
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
@@ -2192,5 +2202,31 @@ mod webrtc_signaling_tests {
             }
             _=>panic!("ICE candidate was not preserved"),
         }
+    }
+}
+
+#[cfg(test)]
+mod forwarded_relay_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn forwarded_relay_request_omits_token_permissions_and_audit_context() {
+        const KEYBOARD_ENABLED: u64 = 2;
+        let addr = (Ipv4Addr::LOCALHOST, 12345).into();
+        let mut request = RequestRelay::new();
+        request.uuid = "relay-session".into();
+        request.token = "test-token".into();
+        let policy = request.control_permissions.mut_or_insert_default();
+        policy.permissions = KEYBOARD_ENABLED;
+        let context = request.controlled_context.mut_or_insert_default();
+        context.conn_audit_ref = "audit-ref".into();
+
+        let forwarded = relay_request_for_peer(request, addr);
+        assert!(forwarded.token.is_empty());
+        assert!(forwarded.control_permissions.is_none());
+        assert!(forwarded.controlled_context.is_none());
+        assert_eq!(forwarded.uuid, "relay-session");
+        assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
     }
 }

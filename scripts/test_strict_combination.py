@@ -181,17 +181,23 @@ def main():
                                 text_field(1, DEVICE) +
                                 text_field(2, "combined-access-test-relay") +
                                 text_field(8, token) + raw_field(9, integer_field(1, 2))
+                                + raw_field(10, text_field(1, "caller-audit-ref"))
+                                + text_field(11, "relay-switch-code")
                             )
 
                         websocket_request(port, 18, relay(VALID_JWT))
                         forwarded = recv_registered_target(receiver, 18)
                         require_permissions(forwarded, 9, PERMISSIONS)
+                        if 10 in forwarded or forwarded.get(11) != [b"relay-switch-code"]:
+                            raise AssertionError("relay audit context or switch code was forwarded incorrectly")
                         if 8 in forwarded:
                             raise AssertionError("relay forwarded the caller session token")
                         IntegrationAPI.role_assigned = False
                         websocket_request(port, 18, relay(VALID_JWT))
                         forwarded = recv_registered_target(receiver, 18)
                         require_permissions(forwarded, 9, None)
+                        if 10 in forwarded or forwarded.get(11) != [b"relay-switch-code"]:
+                            raise AssertionError("relay audit context or switch code was forwarded incorrectly")
                         if 8 in forwarded:
                             raise AssertionError("relay forwarded a token without a role assignment")
                         IntegrationAPI.role_status = 503

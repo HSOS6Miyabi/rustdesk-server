@@ -34,9 +34,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libsodium-dev libssl-dev libsqlite3-dev
       - name: Test server
-        run: cargo test --lib --tests
+        run: cargo test --locked --lib --tests
       - name: Compile executable programs
-        run: cargo build --bins
+        run: cargo build --locked --bins
       - name: Check live TCP, WebSocket and UDP services
         run: python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
 
@@ -66,7 +66,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libsodium-dev libssl-dev libsqlite3-dev
       - name: Compile release programs
-        run: cargo build --release --bins
+        run: cargo build --locked --release --bins
       - name: Prepare release archive
         shell: bash
         run: |

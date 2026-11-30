@@ -28,9 +28,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Verify Rust code
-        run: cargo test --lib --tests
+        run: cargo test --locked --lib --tests
       - name: Compile executables
-        run: cargo build --bins
+        run: cargo build --locked --bins
       - name: Check live rendezvous and relay services
         run: python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
       - name: Check managed registration with a running hbbs process
@@ -58,8 +58,17 @@ jobs:
         working-directory: companion-api
         run: |
           echo "Companion API: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          go build -o "$RUNNER_TEMP/apimain" ./cmd/apimain.go
+          mkdir -p docker-bin
+          go build -o docker-bin/apimain ./cmd/apimain.go
       - name: Verify registration and authorization with a running companion API
+        shell: bash
         run: |
-          python3 scripts/test_real_api_registration.py "$RUNNER_TEMP/apimain" target/debug/hbbs
-          python3 scripts/test_real_api_strict_combination.py "$RUNNER_TEMP/apimain" target/debug/hbbs
+          python3 scripts/test_real_api_registration.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-registration.log
+          python3 scripts/test_real_api_strict_combination.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-authorization.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: companion-api-diagnostics
+          path: companion-*.log
+          if-no-files-found: ignore
+          retention-days: 3

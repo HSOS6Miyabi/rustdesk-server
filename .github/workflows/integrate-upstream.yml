@@ -1,63 +1,39 @@
-name: Integrate RustDesk upstream
-
+name: Review official RustDesk Server changes
 on:
-  push:
-    branches:
-      - maintenance/upstream-2026-11
-    paths:
-      - .github/workflows/integrate-upstream.yml
   workflow_dispatch:
-
+  push:
+    branches: [forapi]
+    paths: ['.github/workflows/integrate-upstream.yml']
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  merge:
+  compare:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Apply upstream changes
+          persist-credentials: false
+      - name: Compare the checked-out revision with the official default branch
         shell: bash
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add official https://github.com/rustdesk/rustdesk-server.git
-          git fetch official master
-          set +e
-          git merge --no-commit --no-ff -X ours official/master
-          result=$?
-          set -e
-          if [ "$result" -ne 0 ]; then
-            git checkout --ours .github/workflows/ghcr.yml README-DE.md README-NL.md README-TW.md || true
-            git add .github/workflows/ghcr.yml README-DE.md README-NL.md README-TW.md || true
-            git checkout official/master -- libs/hbb_common
-            git add libs/hbb_common
-          fi
-          if [ -n "$(git ls-files -u)" ]; then
-            echo "Some conflicts require further review"
-            git ls-files -u
+          git fetch --no-tags https://github.com/rustdesk/rustdesk-server.git HEAD
+          upstream=$(git rev-parse FETCH_HEAD)
+          base=$(git merge-base HEAD "$upstream")
+          {
+            echo '## Upstream review'
+            printf 'Fork: `%s`  \nOfficial: `%s`  \nCommon ancestor: `%s`\n' "$(git rev-parse HEAD)" "$upstream" "$base"
+            echo '```text'
+            git log --oneline "HEAD..$upstream"
+            git diff --stat "$base" "$upstream"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo 'The checked-out revision includes the official default branch.' >> "$GITHUB_STEP_SUMMARY"
+          elif git merge-tree --write-tree HEAD "$upstream"; then
+            echo 'New upstream commits merge without textual conflicts. Review behavior and run the protocol tests before merging.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Manual conflict resolution is required. See the merge-tree output for affected paths.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          python3 - <<'PY'
-          from pathlib import Path
-          for filename in ("AGENTS.md", "debian/README.source", "debian/changelog", "src/rendezvous_server.rs"):
-              p = Path(filename)
-              if not p.exists():
-                  continue
-              content = p.read_text()
-              cleaned = "\n".join(line.rstrip() for line in content.splitlines()).rstrip() + "\n"
-              if cleaned != content:
-                  p.write_text(cleaned)
-          PY
-          git restore --source=HEAD --staged --worktree .github/workflows
-          git add -A
-          git diff --cached --check
-          if git diff --cached --quiet; then
-            echo "No further upstream changes"
-            exit 0
-          fi
-          git commit -m "Merge official RustDesk Server through 2026-11-07"
-          git push origin HEAD:maintenance/upstream-2026-11

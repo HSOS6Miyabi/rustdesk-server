@@ -1,0 +1,68 @@
+name: Verify upstream relay merge
+on:
+  push:
+    branches: [forapi]
+    paths: ['.github/workflows/verify-upstream-756.yml']
+permissions:
+  contents: write
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f71f368068825943b831fc1721f14f9e03464418
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconcile the official request sanitizer and the server role lookup
+        env:
+          UPSTREAM: a04cdde016751bf97b6be455e647edf7248a9ff9
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/rustdesk/rustdesk-server.git "$UPSTREAM"
+          test "$(git diff --name-only HEAD...FETCH_HEAD)" = 'src/rendezvous_server.rs'
+          test "$(git rev-list --count HEAD..FETCH_HEAD)" = 1
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          p=Path('src/rendezvous_server.rs'); src=p.read_text()
+          up=subprocess.check_output(['git','show',f'FETCH_HEAD:{p}']).decode()
+          def block(text, start, end):
+              i=text.index(start); j=text.index(end,i)+len(end);return text[i:j]
+          helper=block(up,'fn relay_request_for_peer(', '\n}')
+          test=block(up,'    fn forwarded_relay_request_omits_token_permissions_and_audit_context()', '\n    }')
+          def edit(s,old,new):
+              assert s.count(old)==1,old
+              return s.replace(old,new)
+          src=edit(src,'Some(rendezvous_message::Union::RequestRelay(mut rf))', 'Some(rendezvous_message::Union::RequestRelay(rf))')
+          marker='                        rf.control_permissions = match control_roles::for_device(&rf.id).await {'
+          src=edit(src,marker,'                        let mut rf = relay_request_for_peer(rf, addr);\n'+marker)
+          src=edit(src,'                        rf.token.clear();\n','')
+          src=edit(src,'                        rf.socket_addr = AddrMangle::encode(addr).into();\n','')
+          src=edit(src,'fn validate_relay_uuid(',helper+'\n\nfn validate_relay_uuid(')
+          src=src.rstrip()+'\n\n#[cfg(test)]\nmod forwarded_relay_tests {\n    use super::*;\n    use std::net::Ipv4Addr;\n\n    #[test]\n'+test+'\n}\n'
+          p.write_text(src)
+          p=Path('scripts/test_strict_combination.py');s=p.read_text();old='text_field(8, token) + raw_field(9, integer_field(1, 2))';s=edit(s,old,old+'\n                                + raw_field(10, text_field(1, "caller-audit-ref"))\n                                + text_field(11, "relay-switch-code")');old='if 8 in forwarded:';assert s.count(old)==2;s=s.replace(old,'if 10 in forwarded or forwarded.get(11) != [b"relay-switch-code"]:\n                            raise AssertionError("relay audit context or switch code was forwarded incorrectly")\n                        '+old);compile(s,str(p),'exec');p.write_text(s)
+          PY
+          git diff --check
+      - name: Record reviewed source objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, os
+          from pathlib import Path
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+          def post(kind,data):return json.loads(subprocess.check_output(['gh','api','-X','POST','repos/'+os.environ['GITHUB_REPOSITORY']+'/git/'+kind,'--input','-'],input=json.dumps(data).encode()))['sha']
+          entries=[]
+          for path in ['src/rendezvous_server.rs','scripts/test_strict_combination.py']:
+              sha=post('blobs',{'content':Path(path).read_text(),'encoding':'utf-8'});assert sha==git('hash-object',path)
+              entries.append({'path':path,'type':'blob','mode':git('ls-files','-s',path).split()[0],'sha':sha})
+          tree=post('trees',{'base_tree':git('rev-parse','HEAD^{tree}'),'tree':entries}); print('MERGE_TREE='+tree)
+          Path(os.environ['RUNNER_TEMP'],'merge-tree.txt').write_text(tree+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-merge-tree
+          path: ${{ runner.temp }}/merge-tree.txt
+          retention-days: 1

@@ -15,10 +15,12 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -41,3 +43,23 @@ jobs:
         run: python3 scripts/test_connection_access.py target/debug/hbbs
       - name: Check deployment, JWT login, access rules and control roles together
         run: python3 scripts/test_strict_combination.py target/debug/hbbs
+      - name: Check out the companion API
+        uses: actions/checkout@v4
+        with:
+          repository: HSOS6Miyabi/rustdesk-api
+          ref: master
+          path: companion-api
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: companion-api/go.mod
+          cache-dependency-path: companion-api/go.sum
+      - name: Build the companion API
+        working-directory: companion-api
+        run: |
+          echo "Companion API: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          go build -o "$RUNNER_TEMP/apimain" ./cmd/apimain.go
+      - name: Verify registration and authorization with a running companion API
+        run: |
+          python3 scripts/test_real_api_registration.py "$RUNNER_TEMP/apimain" target/debug/hbbs
+          python3 scripts/test_real_api_strict_combination.py "$RUNNER_TEMP/apimain" target/debug/hbbs

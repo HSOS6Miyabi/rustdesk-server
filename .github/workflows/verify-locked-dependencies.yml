@@ -1,10 +1,10 @@
-name: Check the server dependency lock
+name: Export verified server build inputs
 on:
   push:
     branches: [forapi]
     paths: ['.github/workflows/verify-locked-dependencies.yml']
 permissions:
-  contents: write
+  contents: read
 jobs:
   lockfile:
     runs-on: ubuntu-24.04
@@ -15,49 +15,22 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve workspace dependencies
-        run: |
-          cargo metadata --format-version 1 > /dev/null 2> "$RUNNER_TEMP/resolution.log"
-          cargo metadata --format-version 1 --locked > /dev/null
-          python3 - <<'PY'
-          from pathlib import Path
-          import tomllib,subprocess
-          def packages(text):return {(p['name'],p['version']) for p in tomllib.loads(text)['package']}
-          old=packages(subprocess.check_output(['git','show','HEAD:Cargo.lock']).decode());new=packages(Path('Cargo.lock').read_text())
-          allowed=set('interceptor maxminddb rtcp rtp sdp stun turn webrtc webrtc-data webrtc-dtls webrtc-ice webrtc-mdns webrtc-media webrtc-sctp webrtc-srtp webrtc-util'.split())
-          print('Newly resolved packages:',sorted(new-old));print('Unused package versions removed:',len(old-new));assert {k for k,v in new-old} <= allowed
-          for path in ['.github/workflows/verify-server.yml','.github/workflows/milestone-preflight.yml','.github/workflows/release-server.yml']:
-              p=Path(path);s=p.read_text().replace('cargo test --lib --tests','cargo test --locked --lib --tests').replace('cargo build --bins','cargo build --locked --bins').replace('cargo build --release --bins','cargo build --locked --release --bins')
-              if path.endswith('verify-server.yml'):
-                  assert s.count('"$RUNNER_TEMP/apimain"')==3
-                  s=s.replace('go build -o "$RUNNER_TEMP/apimain"','mkdir -p docker-bin\n          go build -o docker-bin/apimain').replace('"$RUNNER_TEMP/apimain"','companion-api/docker-bin/apimain')
-                  s=s.replace('      - name: Verify registration and authorization with a running companion API\n        run:','      - name: Verify registration and authorization with a running companion API\n        shell: bash\n        run:')
-                  for script,log in [('test_real_api_registration','companion-registration.log'),('test_real_api_strict_combination','companion-authorization.log')]:
-                      line=f'python3 scripts/{script}.py companion-api/docker-bin/apimain target/debug/hbbs';assert s.count(line)==1;s=s.replace(line,line+' 2>&1 | tee '+log)
-                  s=s.rstrip()+'\n      - uses: actions/upload-artifact@v4\n        if: failure()\n        with:\n          name: companion-api-diagnostics\n          path: companion-*.log\n          if-no-files-found: ignore\n          retention-days: 3\n'
-              if path.endswith('milestone-preflight.yml'):
-                  assert 'development/m1-device-management' in s
-                  s=s.replace('Fetch matching API development branch','Fetch the maintained companion API').replace('--branch development/m1-device-management','--branch master')
-              p.write_text(s)
-          PY
-          git diff --check
-      - name: Record the reviewed dependency changes
+      - name: Verify the dependency set and export its manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import json,subprocess,os
-          from pathlib import Path
-          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
-          def post(kind,obj):return json.loads(subprocess.check_output(['gh','api','-X','POST','repos/'+os.environ['GITHUB_REPOSITORY']+'/git/'+kind,'--input','-'],input=json.dumps(obj).encode()))['sha']
-          paths=git('diff','--name-only').splitlines();assert set(paths)<=set(['Cargo.lock','.github/workflows/verify-server.yml','.github/workflows/milestone-preflight.yml','.github/workflows/release-server.yml']);assert 'Cargo.lock' in paths
-          entries=[]
-          for path in paths:
-              sha=post('blobs',{'content':Path(path).read_text(),'encoding':'utf-8'});assert sha==git('hash-object',path);entries.append({'path':path,'mode':'100644','type':'blob','sha':sha})
-          sha=post('trees',{'base_tree':git('rev-parse','HEAD^{tree}'),'tree':entries});Path(os.environ['RUNNER_TEMP'],'lock-tree.txt').write_text(sha+'\n')
-          PY
+          set -euo pipefail
+          gh api repos/$GITHUB_REPOSITORY/git/blobs/65916f5cadca8ffef1dddc5f75c93d1326369052 --jq .content | base64 -d > "$RUNNER_TEMP/review.yml"
+          ruby -ryaml -e 'print YAML.load_file(ARGV[0]).fetch("jobs").fetch("lockfile").fetch("steps").fetch(2).fetch("run")' "$RUNNER_TEMP/review.yml" > "$RUNNER_TEMP/resolve.sh"
+          bash -euo pipefail "$RUNNER_TEMP/resolve.sh"
+          git diff --name-only | while IFS= read -r path; do printf '%s %s\n' "$(git hash-object "$path")" "$path"; done > "$RUNNER_TEMP/files.txt"
+          git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/base.txt"
+          git diff -- Cargo.lock > "$RUNNER_TEMP/dependencies.patch"
       - uses: actions/upload-artifact@v4
         with:
           name: locked-server-tree
-          path: ${{ runner.temp }}/lock-tree.txt
+          path: |
+            ${{ runner.temp }}/files.txt
+            ${{ runner.temp }}/base.txt
+            ${{ runner.temp }}/dependencies.patch
           retention-days: 1

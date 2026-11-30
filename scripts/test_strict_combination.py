@@ -56,6 +56,8 @@ class IntegrationAPI(BaseHTTPRequestHandler):
     requests = []
     deployment_enabled = True
     unavailable = False
+    role_status = 200
+    role_assigned = True
 
     def send_data(self, status, payload):
         body = json.dumps(payload).encode()
@@ -104,8 +106,8 @@ class IntegrationAPI(BaseHTTPRequestHandler):
         if not self.authorized() or parsed.path != "/internal/v1/control/permissions" or device_ids != [DEVICE]:
             self.send_data(403, {"error": "denied"})
             return
-        self.send_data(200, {
-            "assigned": True, "permissions": PERMISSIONS, "source": "device",
+        self.send_data(self.role_status, {
+            "assigned": self.role_assigned, "permissions": PERMISSIONS if self.role_assigned else 0, "source": "device",
         })
 
     def log_message(self, *_):
@@ -178,12 +180,28 @@ def main():
                             return (
                                 text_field(1, DEVICE) +
                                 text_field(2, "combined-access-test-relay") +
-                                text_field(8, token)
+                                text_field(8, token) + raw_field(9, integer_field(1, 2))
                             )
 
                         websocket_request(port, 18, relay(VALID_JWT))
                         forwarded = recv_registered_target(receiver, 18)
                         require_permissions(forwarded, 9, PERMISSIONS)
+                        if 8 in forwarded:
+                            raise AssertionError("relay forwarded the caller session token")
+                        IntegrationAPI.role_assigned = False
+                        websocket_request(port, 18, relay(VALID_JWT))
+                        forwarded = recv_registered_target(receiver, 18)
+                        require_permissions(forwarded, 9, None)
+                        if 8 in forwarded:
+                            raise AssertionError("relay forwarded a token without a role assignment")
+                        IntegrationAPI.role_status = 503
+                        for tag, body in [(8, punch(VALID_JWT)), (18, relay(VALID_JWT))]:
+                            websocket_request(port, tag, body, denied=True)
+                            must_not_forward(receiver)
+                        IntegrationAPI.role_status = 200
+                        IntegrationAPI.role_assigned = True
+                        websocket_request(port, 18, relay(VALID_JWT))
+                        require_permissions(recv_registered_target(receiver, 18), 9, PERMISSIONS)
 
                         websocket_request(port, 18, relay("invalid-jwt-that-mock-api-allows"), denied=True)
                         must_not_forward(receiver)

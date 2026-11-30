@@ -749,16 +749,18 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
-                    }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
-                        if let Some(bits) = control_roles::for_device(&rf.id).await {
-                            rf.control_permissions = MessageField::some(ControlPermissions {
+                        rf.control_permissions = match control_roles::for_device(&rf.id).await {
+                            Ok(Some(bits)) => MessageField::some(ControlPermissions {
                                 permissions: bits,
                                 ..Default::default()
-                            });
+                            }),
+                            Ok(None) => MessageField::none(),
+                            Err(_) => return false,
+                        };
+                        rf.token.clear();
+                        if let Some(sink) = sink.take() {
+                            self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                         }
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
@@ -1235,11 +1237,19 @@ impl RendezvousServer {
             .await;
 
             let control_permissions = match control_roles::for_device(&id).await {
-                Some(bits) => MessageField::some(ControlPermissions {
+                Ok(Some(bits)) => MessageField::some(ControlPermissions {
                     permissions: bits,
                     ..Default::default()
                 }),
-                None => MessageField::none(),
+                Ok(None) => MessageField::none(),
+                Err(_) => {
+                    let mut reply = RendezvousMessage::new();
+                    reply.set_punch_hole_response(PunchHoleResponse {
+                        other_failure: "Control permissions are temporarily unavailable.".to_owned(),
+                        ..Default::default()
+                    });
+                    return Ok((reply, None));
+                }
             };
             let mut msg_out = RendezvousMessage::new();
             let peer_is_lan = self.is_lan(peer_addr);

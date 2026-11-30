@@ -275,7 +275,7 @@ otherwise.
 
 组合容器中可以用 `REQUIRE_DEVICE_DEPLOYMENT=Y` 和 `RUSTDESK_API_INTERNAL_KEY` 同时配置 API 与 `hbbs`。API 支持使用相同名称的环境变量。
 
-分开部署时，需要让 `RUSTDESK_API_INTERNAL_URL` 指向 API 的内部服务地址，并限制该接口的网络访问。跨服务器通信建议使用 HTTPS 或可信任的内部网络。
+分开部署时，需要让 `RUSTDESK_API_INTERNAL_URL` 指向 API 的内部服务地址，并限制该接口的网络访问。跨服务器通信建议使用 HTTPS 或可信任的内部网络。设备登记、连接授权、控制角色和中继节点同步接口均应配置最终地址。hbbs 不跟随这些接口返回的 HTTP 重定向。
 
 当 `MUST_LOGIN=Y` 时，必须配置 `RUSTDESK_API_JWT_KEY`。不需要限制账户登录时可以继续使用 `MUST_LOGIN=N`。
 
@@ -361,7 +361,7 @@ export RUSTDESK_API_INTERNAL_KEY="替换为与 API 一致的内部通信密钥"
 export RUSTDESK_API_CONTROL_CACHE_SECONDS=5
 ```
 
-当管理员在 API 中为设备分配角色后，hbbs 会在下一次连接协商时向被控客户端传送生效的 `ControlPermissions`。所有权限状态均按官方协议执行：`0` 沿用设备设置，`1` 禁止，`2` 允许。未分配角色时，客户端继续使用自己的权限设置。
+当管理员在 API 中为设备分配角色后，hbbs 会在下一次连接协商时向被控客户端传送生效的 `ControlPermissions`。所有权限状态均按官方协议执行：`0` 沿用设备设置，`1` 禁止，`2` 允许。未分配角色时，客户端继续使用自己的权限设置。启用控制角色查询后，如果没有有效的缓存且 API 查询失败，hbbs 会拒绝本次连接。API 恢复后，客户端可以重新连接。中继请求中的账户令牌仅供 hbbs 验证，转发给被控端的权限由 hbbs 根据角色查询结果填写。
 
 API 与 hbbs 分别部署时，要把内部接口地址设置为 hbbs 实际能够访问的地址。Docker 容器中的 `127.0.0.1` 指向该容器自身，跨容器部署需要使用实际的内部服务名称或 IP 地址。
 

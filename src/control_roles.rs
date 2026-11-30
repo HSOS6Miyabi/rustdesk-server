@@ -75,16 +75,17 @@ async fn request(device_id: &str)->Result<Option<u64>,String>{
 // No assignment leaves the device's regular permissions untouched.
 // A brief per-device cache avoids an HTTP request for every repeated
 // rendezvous attempt while allowing role edits to take effect promptly.
-pub(crate) async fn for_device(device_id:&str)->Option<u64>{
-    if !configured()||device_id.is_empty()||device_id.len()>253 {
-        return None;
+pub(crate) async fn for_device(device_id:&str)->Result<Option<u64>,String>{
+    if !configured() { return Ok(None); }
+    if device_id.is_empty() || device_id.len()>253 {
+        return Err("invalid control role target".to_owned());
     }
     let ttl=cache_seconds();
     if ttl>0{
         let cache=CACHE.lock().await;
         if let Some((created,result))=cache.get(device_id){
             if created.elapsed()<Duration::from_secs(ttl){
-                return *result;
+                return Ok(*result);
             }
         }
     }
@@ -98,11 +99,11 @@ pub(crate) async fn for_device(device_id:&str)->Option<u64>{
                 }
                 cache.insert(device_id.to_owned(),(Instant::now(),result));
             }
-            result
+            Ok(result)
         }
         Err(err)=>{
             log::warn!("Unable to retrieve control role for {}: {}",device_id,err);
-            None
+            Err(err)
         }
     }
 }

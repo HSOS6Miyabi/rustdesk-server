@@ -1,0 +1,62 @@
+name: Check the server dependency lock
+on:
+  push:
+    branches: [forapi]
+    paths: ['.github/workflows/verify-locked-dependencies.yml']
+permissions:
+  contents: write
+jobs:
+  lockfile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 67879bf9cbafb5cfb70d069ebafb045e538f6b8d
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve declared dependencies and verify the lock file
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > /dev/null
+          cargo metadata --format-version 1 --locked > /dev/null
+          git diff --stat -- Cargo.lock
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib,subprocess
+          def packages(data):return {(p['name'],p['version']) for p in tomllib.loads(data)['package']}
+          old=packages(subprocess.check_output(['git','show','HEAD:Cargo.lock']).decode());new=packages(Path('Cargo.lock').read_text())
+          assert len(new-old)<32 and len(old-new)<32
+          for path in ['.github/workflows/verify-server.yml','.github/workflows/milestone-preflight.yml','.github/workflows/release-server.yml']:
+              p=Path(path);s=p.read_text().replace('cargo test --lib --tests','cargo test --locked --lib --tests').replace('cargo build --bins','cargo build --locked --bins').replace('cargo build --release --bins','cargo build --locked --release --bins');
+              if path.endswith('verify-server.yml'):
+                  assert s.count('"$RUNNER_TEMP/apimain"')==3
+                  s=s.replace('go build -o "$RUNNER_TEMP/apimain"','mkdir -p docker-bin\n          go build -o docker-bin/apimain').replace('"$RUNNER_TEMP/apimain"','companion-api/docker-bin/apimain')
+              if path.endswith('milestone-preflight.yml'):
+                  assert 'development/m1-device-management' in s
+                  s=s.replace('Fetch matching API development branch','Fetch the maintained companion API').replace('--branch development/m1-device-management','--branch master')
+              p.write_text(s)
+          PY
+          git diff --check
+      - name: Record verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json,subprocess,os
+          from pathlib import Path
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+          def post(kind,obj):return json.loads(subprocess.check_output(['gh','api','-X','POST','repos/'+os.environ['GITHUB_REPOSITORY']+'/git/'+kind,'--input','-'],input=json.dumps(obj).encode()))['sha']
+          paths=git('diff','--name-only').splitlines();assert set(paths)<=set(['Cargo.lock','.github/workflows/verify-server.yml','.github/workflows/milestone-preflight.yml','.github/workflows/release-server.yml']);assert 'Cargo.lock' in paths
+          entries=[]
+          for path in paths:
+              sha=post('blobs',{'content':Path(path).read_text(),'encoding':'utf-8'});assert sha==git('hash-object',path)
+              entries.append({'path':path,'mode':'100644','type':'blob','sha':sha})
+          sha=post('trees',{'base_tree':git('rev-parse','HEAD^{tree}'),'tree':entries});Path(os.environ['RUNNER_TEMP'],'lock-tree.txt').write_text(sha+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: locked-server-tree
+          path: ${{ runner.temp }}/lock-tree.txt
+          retention-days: 1

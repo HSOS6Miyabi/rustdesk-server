@@ -1,0 +1,35 @@
+# Example for separately running hbbs/hbbr on a dedicated Linux host.
+# Use a tested image by immutable digest or pinned local tag.
+services:
+  hbbs:
+    image: "${RUSTDESK_SERVER_IMAGE:?Set a verified server image}"
+    entrypoint: ["/usr/bin/hbbs"]
+    command: []
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /data
+    volumes:
+      - type: bind
+        source: "${RUSTDESK_DATA_DIR:?Set the established data directory}"
+        target: /data
+    environment:
+      RELAY_SERVERS: "${RUSTDESK_RELAY_SERVERS:?Set the reachable native relay address}"
+    ulimits:
+      nofile:
+        soft: 16777216
+        hard: 16777216
+  hbbr:
+    image: "${RUSTDESK_SERVER_IMAGE:?Set a verified server image}"
+    entrypoint: ["/usr/bin/hbbr"]
+    command: []
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /data
+    volumes:
+      - type: bind
+        source: "${RUSTDESK_DATA_DIR:?Set the established data directory}"
+        target: /data
+    ulimits:
+      nofile:
+        soft: 16777216
+        hard: 16777216

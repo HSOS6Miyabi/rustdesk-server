@@ -13,7 +13,10 @@ from threading import Thread
 import time
 
 from test_runtime import find_ports
-from test_webrtc_rendezvous import parse_fields, raw_field, text_field
+from test_webrtc_rendezvous import (
+    parse_fields, raw_field, register_ws_target, text_field, ws_recv_binary,
+    ws_send_binary, ws_upgrade,
+)
 
 
 class AuthorizationHandler(BaseHTTPRequestHandler):
@@ -52,6 +55,24 @@ def register_device(port, device_id, uuid, pk):
         raise AssertionError(f"Missing public-key registration reply: {outer!r}")
     result = parse_fields(outer[16][0])
     return result.get(1, [0])[0]
+
+
+def check_ws_revocation(port, uuid, pk):
+    device = "deploy-ws-revoked"
+    AuthorizationHandler.results[device] = "OK"
+    with ws_upgrade(port + 2) as target:
+        register_ws_target(target, device, (uuid, pk))
+        AuthorizationHandler.results[device] = "NOT_DEPLOYED"
+        request = text_field(1, device) + raw_field(2, uuid) + raw_field(3, pk)
+        ws_send_binary(target, raw_field(15, request))
+        reply = parse_fields(ws_recv_binary(target))
+        if 16 not in reply or parse_fields(reply[16][0]).get(1) != [8]:
+            raise AssertionError("Revoked WebSocket registration did not receive NOT_DEPLOYED")
+        try:
+            if target.recv(1):
+                raise AssertionError("Revoked WebSocket registration remained active")
+        except ConnectionResetError:
+            pass
 
 
 def wait_for_port(port, process):
@@ -111,6 +132,7 @@ def main():
 
                     if register_device(port, taken, uuid, pk) != 3:
                         raise AssertionError("Conflicting device ID was not rejected")
+                    check_ws_revocation(port, uuid, pk)
                     ids = [item["id"] for item in AuthorizationHandler.received]
                     if not {unknown, allowed, taken}.issubset(ids):
                         raise AssertionError(f"API missed registration requests: {ids!r}")

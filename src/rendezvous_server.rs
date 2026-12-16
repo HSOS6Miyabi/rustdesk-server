@@ -49,7 +49,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Instant,
 };
 
@@ -68,7 +68,25 @@ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungsteni
 struct SafeWsSink {
     sink: WsSink,
     encrypt: Option<Encrypt>,
-    owner: Arc<()>,
+}
+
+// A registration belongs to the live connection, not to any one connection
+// attempt. The lookup table must not keep its socket open after disconnect.
+struct WsTarget {
+    id: String,
+    sink: Mutex<Sink>,
+}
+
+impl WsTarget {
+    async fn send(&self, msg: &RendezvousMessage) -> ResultType<()> {
+        timeout(3000, async { self.sink.lock().await.send(msg).await }).await??;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct WsSession {
+    target: Option<Arc<WsTarget>>,
 }
 
 struct SafeTcpStreamSink {
@@ -81,23 +99,23 @@ enum Sink {
 }
 
 impl Sink {
-    async fn send(&mut self, msg: &RendezvousMessage) {
-        if let Ok(mut bytes) = msg.write_to_bytes() {
-            match self {
-                Sink::Wss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(tungstenite::Message::Binary(bytes.into())).await)
+    async fn send(&mut self, msg: &RendezvousMessage) -> ResultType<()> {
+        let mut bytes = msg.write_to_bytes()?;
+        match self {
+            Sink::Wss(s) => {
+                if let Some(key) = s.encrypt.as_mut() {
+                    bytes = key.enc(&bytes);
                 }
-                Sink::Tss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(Bytes::from(bytes)).await)
+                s.sink.send(tungstenite::Message::Binary(bytes.into())).await?;
+            }
+            Sink::Tss(s) => {
+                if let Some(key) = s.encrypt.as_mut() {
+                    bytes = key.enc(&bytes);
                 }
+                s.sink.send(Bytes::from(bytes)).await?;
             }
         }
+        Ok(())
     }
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -260,7 +278,7 @@ pub struct RendezvousServer {
     default_relay_servers: String,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    ws_map: Arc<Mutex<HashMap<SocketAddr, Weak<WsTarget>>>>,
 }
 
 enum LoopFailure {
@@ -709,8 +727,9 @@ impl RendezvousServer {
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         key: &str,
-        ws: bool,
+        ws_session: Option<&mut WsSession>,
     ) -> bool {
+        let ws = ws_session.is_some();
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             // log::debug!("Received TCP message from {}: {:?}", addr, msg_in);
             match msg_in.union {
@@ -774,10 +793,14 @@ impl RendezvousServer {
                         if let Some(sink) = sink.take() {
                             self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                         }
+                        let id = rf.id.clone();
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        if let Err(err) = self.forward_to_peer(&id, peer_addr, msg_out).await {
+                            log::debug!("Relay request forwarding failed: {err}");
+                            return false;
+                        }
                     }
                     return true;
                 }
@@ -830,33 +853,41 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    let response = self.handle_register_pk(rk, addr, ws).await;
-                    match response {
-                        Err(err) => {
-                            let mut msg_out = RendezvousMessage::new();
-                            msg_out.set_register_pk_response(RegisterPkResponse {
-                                result: err.into(),
-                                ..Default::default()
-                            });
-                            Self::send_to_sink(sink, msg_out).await;
-                            return false;
-                        }
-                        Ok(res) => {
-                            let mut msg_out = RendezvousMessage::new();
-                            msg_out.set_register_pk_response(RegisterPkResponse {
-                                result: res.into(),
-                                ..Default::default()
-                            });
-                            Self::send_to_sink(sink, msg_out).await;
-                            if ws {
-                                // for ws, we can only get addr when register_pk
-                                if let Some(sink) = sink.take() {
-                                    self.ws_map.lock().await.insert(try_into_v4(addr), sink);
-                                }
-                            }
-                            return true;
-                        }
+                    let id = rk.id.clone();
+                    let existing = ws_session.as_ref().and_then(|s| s.target.clone());
+                    if ws && existing.is_none() && sink.is_none() {
+                        return false;
                     }
+                    // A repeat registration must be validated again. A different
+                    // device must establish its own registration connection.
+                    let response = if existing.as_ref().is_some_and(|target| target.id != id) {
+                        Err(UUID_MISMATCH)
+                    } else {
+                        self.handle_register_pk(rk, addr, ws).await
+                    };
+                    let approved = matches!(response, Ok(register_pk_response::Result::OK));
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_register_pk_response(RegisterPkResponse {
+                        result: response.unwrap_or_else(|err| err).into(),
+                        ..Default::default()
+                    });
+                    if let Some(target) = existing {
+                        return target.send(&msg_out).await.is_ok() && approved;
+                    }
+                    if !approved || !ws {
+                        Self::send_to_sink(sink, msg_out).await;
+                        return approved;
+                    }
+                    let (Some(session), Some(sink)) = (ws_session, sink.take()) else {
+                        return false;
+                    };
+                    let target = Arc::new(WsTarget { id, sink: Mutex::new(sink) });
+                    // Publish before acknowledging registration while keeping
+                    // the ACK ahead of any concurrent forwarding to this peer.
+                    let mut writer = target.sink.lock().await;
+                    self.ws_map.lock().await.insert(try_into_v4(addr), Arc::downgrade(&target));
+                    session.target = Some(target.clone());
+                    return matches!(timeout(3000, writer.send(&msg_out)).await, Ok(Ok(())));
                 }
                 Some(rendezvous_message::Union::KeyExchange(ex)) => {
                     log::trace!("KeyExchange {:?} <- bytes: {:?}", addr, hex::encode(&bytes));
@@ -1038,7 +1069,10 @@ impl RendezvousServer {
             }
         }
         if changed || ws {
-            self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+            let result = self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+            if result != register_pk_response::Result::OK {
+                return Err(result);
+            }
         } else if device_deployment::enabled() {
             // The identity was approved, even though its persisted key did not change.
             let mut active = peer.write().await;
@@ -1345,6 +1379,25 @@ impl RendezvousServer {
         Ok(())
     }
 
+    async fn forward_to_peer(
+        &self,
+        id: &str,
+        addr: SocketAddr,
+        message: RendezvousMessage,
+    ) -> ResultType<()> {
+        let target = self.ws_map.lock().await
+            .get(&try_into_v4(addr))
+            .and_then(Weak::upgrade)
+            .filter(|target| target.id == id);
+        if let Some(target) = target {
+            // A slow peer must not hold the global registration lock.
+            target.send(&message).await?;
+        } else {
+            self.tx.send(Data::Msg(message.into(), addr))?;
+        }
+        Ok(())
+    }
+
     async fn forward_webrtc_ice(
         &mut self,
         from: SocketAddr,
@@ -1372,17 +1425,13 @@ impl RendezvousServer {
         }
         if !route.accept(&ice) { return; }
         let recipient = route.target_addr;
+        let target_id = route.target_id.clone();
         drop(routes);
 
         let mut message = RendezvousMessage::new();
         message.set_ice_candidate(ice);
         if requester == from {
-            let mut ws = self.ws_map.lock().await;
-            if let Some(sink) = ws.get_mut(&recipient) {
-                let _ = timeout(3000, sink.send(&message)).await;
-            } else {
-                self.tx.send(Data::Msg(message.into(), recipient)).ok();
-            }
+            allow_err!(self.forward_to_peer(&target_id, recipient, message).await);
         } else {
             let mut tcp = self.tcp_punch.lock().await;
             if let Some(sink) = tcp.get_mut(&requester) {
@@ -1412,7 +1461,7 @@ impl RendezvousServer {
     #[inline]
     async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage) {
         if let Some(sink) = sink.as_mut() {
-            sink.send(&msg).await;
+            allow_err!(sink.send(&msg).await);
         }
     }
 
@@ -1446,22 +1495,11 @@ impl RendezvousServer {
                 if routes.len() < WEBRTC_ICE_MAX_ROUTES {
                     routes.insert(
                         try_into_v4(addr),
-                        WebRtcIceRoute::new(peer_id, peer_addr),
+                        WebRtcIceRoute::new(peer_id.clone(), peer_addr),
                     );
                 }
             }
-            let mut peers = self.ws_map.lock().await;
-            if is_webrtc {
-                if let Some(sink) = peers.get_mut(&try_into_v4(peer_addr)) {
-                    let _ = timeout(3000, sink.send(&msg)).await;
-                    return Ok(());
-                }
-            }
-            if let Some(mut sink) = peers.remove(&try_into_v4(peer_addr)) {
-                let _ = timeout(3000, sink.send(&msg)).await;
-            } else {
-                self.tx.send(Data::Msg(msg.into(), peer_addr))?;
-            }
+            self.forward_to_peer(&peer_id, peer_addr, msg).await?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
@@ -1850,28 +1888,26 @@ impl RendezvousServer {
             )
             .await??;
             let (a, mut b) = ws_stream.split();
-            let owner = Arc::new(());
+            let mut session = WsSession::default();
             sink = Some(Sink::Wss(SafeWsSink {
                 sink: a,
                 encrypt: None,
-                owner: owner.clone(),
             }));
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                    if !self.handle_tcp(&bytes, &mut sink, addr, key, Some(&mut session)).await {
                         break;
                     }
                 }
             }
-            // RegisterPk parks the write half in ws_map. Dropping only the
-            // reader leaves the socket open after EOF, errors and idle timeout.
-            // A new connection may already have reused the proxy address.
-            let normalized = try_into_v4(addr);
-            let mut peers = self.ws_map.lock().await;
-            if matches!(peers.get(&normalized), Some(Sink::Wss(peer))
-                if Arc::ptr_eq(&peer.owner, &owner))
-            {
-                peers.remove(&normalized);
+            if let Some(target) = session.target {
+                // A newer connection may already have reused the proxy address.
+                let normalized = try_into_v4(addr);
+                let mut peers = self.ws_map.lock().await;
+                let owner = Arc::downgrade(&target);
+                if peers.get(&normalized).is_some_and(|peer| peer.ptr_eq(&owner)) {
+                    peers.remove(&normalized);
+                }
             }
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
@@ -1895,7 +1931,7 @@ impl RendezvousServer {
                         }
                     }
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, None).await {
                     break;
                 }
             }

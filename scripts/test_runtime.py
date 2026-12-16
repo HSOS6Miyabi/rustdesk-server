@@ -10,7 +10,9 @@ import sys
 import tempfile
 import time
 
-from test_webrtc_rendezvous import check_webrtc_signaling, check_ws_registration_cleanup
+from test_webrtc_rendezvous import (
+    check_webrtc_signaling, check_ws_registration_cleanup, check_ws_relay_fallback,
+)
 
 
 def open_port(port, socktype=socket.SOCK_STREAM):
@@ -116,6 +118,7 @@ def main():
             public_key=(workpath / "id_ed25519.pub").read_text().strip()
             if not public_key:
                 raise AssertionError("Server generated an empty public key")
+            check_ws_relay_fallback(base, public_key)
             check_webrtc_signaling(base, public_key)
             print("Both servers started; TCP, WebSocket, UDP and WebRTC signaling checks passed.")
         except Exception:

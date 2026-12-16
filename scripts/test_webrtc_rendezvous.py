@@ -134,9 +134,9 @@ def ws_recv_binary(sock):
     return data
 
 
-def register_ws_target(sock, target):
-    register_pk = (text_field(1, target) + raw_field(2, os.urandom(16))
-                   + raw_field(3, os.urandom(32)))
+def register_ws_target(sock, target, identity=None):
+    uuid, key = identity or (os.urandom(16), os.urandom(32))
+    register_pk = text_field(1, target) + raw_field(2, uuid) + raw_field(3, key)
     ws_send_binary(sock, raw_field(15, register_pk))
     response = parse_fields(ws_recv_binary(sock))
     if 16 not in response or parse_fields(response[16][0]).get(1, [0])[0] != 0:
@@ -159,6 +159,57 @@ def check_ws_registration_cleanup(base):
             if data:
                 raise AssertionError("Expected EOF from the disconnected registration")
     print("Registered WebSocket connections were released on disconnect.")
+
+
+def check_ws_relay_fallback(base, server_key):
+    """Use the target registration for direct relay requests and post-punch retries."""
+    port = base + 2
+    device = "ws-relay-target"
+    relay_server = f"127.0.0.1:{base + 1}"
+    with ws_upgrade(port) as target:
+        identity = (os.urandom(16), os.urandom(32))
+        register_ws_target(target, device, identity)
+        target.settimeout(3)
+        for attempt in ("direct", "fallback"):
+            if attempt == "fallback":
+                with ws_upgrade(port) as puncher:
+                    punch = text_field(1, device) + text_field(3, server_key)
+                    ws_send_binary(puncher, raw_field(8, punch))
+                    if 9 not in parse_fields(ws_recv_binary(target)):
+                        raise AssertionError("WebSocket peer did not receive PunchHole")
+
+            # As in the client, a relay attempt uses a fresh control socket.
+            with ws_upgrade(port) as caller:
+                relay_id = "ws-relay-" + attempt
+                request = (text_field(1, device) + text_field(2, relay_id)
+                           + text_field(4, relay_server))
+                ws_send_binary(caller, raw_field(18, request))
+                forwarded = parse_fields(parse_fields(ws_recv_binary(target))[18][0])
+                if forwarded.get(2) != [relay_id.encode()] or not forwarded.get(3):
+                    raise AssertionError("Relay ID or caller return address lost")
+                if forwarded.get(4) != [relay_server.encode()]:
+                    raise AssertionError("Relay address changed during forwarding")
+                with ws_upgrade(port) as responder:
+                    ack = raw_field(1, forwarded[3][0])
+                    ws_send_binary(responder, raw_field(19, ack))
+                    if 19 not in parse_fields(ws_recv_binary(caller)):
+                        raise AssertionError("Caller did not receive RelayResponse")
+
+            with ws_upgrade(base + 3) as left, ws_upgrade(base + 3) as right:
+                join = raw_field(18, text_field(2, relay_id) + text_field(6, server_key))
+                ws_send_binary(left, join)
+                ws_send_binary(right, join)
+                ws_send_binary(left, b"relay-ping")
+                if ws_recv_binary(right) != b"relay-ping":
+                    raise AssertionError("Relay lost the controller payload")
+                ws_send_binary(right, b"relay-pong")
+                if ws_recv_binary(left) != b"relay-pong":
+                    raise AssertionError("Relay lost the target payload")
+
+        # A same-device refresh must still receive the registration reply.
+        register_ws_target(target, device, identity)
+
+    print("WebSocket direct/fallback signaling and bidirectional relay passed.")
 
 
 def check_webrtc_signaling(base, server_key):

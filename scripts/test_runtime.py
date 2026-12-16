@@ -5,6 +5,7 @@ import os
 import pathlib
 import random
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import time
 
 from test_webrtc_rendezvous import (
     check_webrtc_signaling, check_ws_registration_cleanup, check_ws_relay_fallback,
+    check_ws_presence, parse_fields, raw_field, text_field,
 )
 
 
@@ -73,6 +75,60 @@ def check_udp_rendezvous(port):
         raise AssertionError(f"Unexpected UDP registration response: {response[:30]!r}")
 
 
+def check_registration_recovery(port, path):
+    """An unsuccessful SQLite write must not be visible, even on a retry."""
+    with sqlite3.connect(path) as db, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.connect(("127.0.0.1", port))
+        peer.settimeout(3)
+
+        def register(device, key, expected):
+            payload = text_field(1, device) + raw_field(2, identity) + raw_field(3, key)
+            peer.send(raw_field(15, payload))
+            reply = parse_fields(peer.recv(4096))
+            result = parse_fields(reply[16][0]).get(1, [0])[0]
+            if result != expected:
+                raise AssertionError(f"Unexpected registration result for {device}: {result}")
+
+        for op in ("INSERT", "UPDATE"):
+            device = f"db-retry-{op.lower()}"
+            identity, key = os.urandom(16), os.urandom(32)
+            if op == "UPDATE":
+                register(device, os.urandom(32), 0)
+
+            db.execute(f"""CREATE TRIGGER test_failed_write BEFORE {op} ON peer
+                         BEGIN SELECT RAISE(ABORT, 'simulated storage error'); END""")
+            try:
+                register(device, key, 7)  # SERVER_ERROR
+            finally:
+                db.execute("DROP TRIGGER test_failed_write")
+
+            if op == "INSERT":
+                peer.send(raw_field(6, text_field(1, device)))
+                reply = parse_fields(peer.recv(4096))
+                if parse_fields(reply[7][0]).get(2) != [1]:
+                    raise AssertionError("Failed registration was already marked active")
+            register(device, key, 0)
+            if db.execute("SELECT pk FROM peer WHERE id=?", (device,)).fetchone() != (key,):
+                raise AssertionError(f"{op} retry was acknowledged but not persisted")
+    print("Failed inserts and updates remain retryable and are not published early.")
+
+
+def check_invalid_config(hbbs, hbbr, work, env):
+    for binary in (hbbs, hbbr):
+        result = subprocess.run(
+            [binary, "--bind=127.0.0.1", "--port=65534"], cwd=work, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4,
+        )
+        if result.returncode == 0 or b"Invalid port" not in result.stderr:
+            raise AssertionError("A listener port must leave room for the WebSocket port")
+    result = subprocess.run(
+        [hbbs, "--bind=127.0.0.1"], cwd=work, env={**env, "MAX_DATABASE_CONNECTIONS": "0"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4,
+    )
+    if result.returncode == 0 or b"MAX_DATABASE_CONNECTIONS" not in result.stderr:
+        raise AssertionError("A zero-sized database pool must be rejected at startup")
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("Usage: test_runtime.py /path/to/hbbs /path/to/hbbr")
@@ -81,8 +137,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rustdesk-runtime-") as work:
         workpath = pathlib.Path(work)
         env = os.environ.copy()
+        env["DB_URL"] = str(workpath / "db_v2.sqlite3")
         env["TEST_HBBS"] = "no"
         env["MUST_LOGIN"] = "N"
+        check_invalid_config(hbbs, hbbr, work, env)
         processes = []
         logs = []
         try:
@@ -114,7 +172,9 @@ def main():
             check_websocket(base + 2)
             check_websocket(base + 3)
             check_udp_rendezvous(base)
+            check_registration_recovery(base, workpath / "db_v2.sqlite3")
             check_ws_registration_cleanup(base)
+            check_ws_presence(base)
             public_key=(workpath / "id_ed25519.pub").read_text().strip()
             if not public_key:
                 raise AssertionError("Server generated an empty public key")

@@ -13,6 +13,10 @@ from threading import Thread
 import time
 
 from test_runtime import find_ports
+from test_webrtc_rendezvous import (
+    integer_field, parse_fields, raw_field, register_ws_target, send_framed,
+    text_field, ws_recv_binary, ws_upgrade,
+)
 
 
 class RelayHandler(socketserver.BaseRequestHandler):
@@ -56,6 +60,36 @@ def console(port, command):
         stream.settimeout(2)
         stream.sendall(command.encode())
         return stream.recv(4096).decode(errors="replace").strip()
+
+
+def check_relay_mode(port, public_key):
+    """Toggling relay-only must leave the configured pool and fallback intact."""
+    target = "force-relay-same-lan"
+    pool = set(console(port - 1, "rs").splitlines())
+    if not pool:
+        raise AssertionError("Missing relay before mode change")
+    with ws_upgrade(port + 2) as device:
+        register_ws_target(device, target)
+        for mode, request_force in ((None, True), ("Y", False), ("N", False)):
+            if mode is not None:
+                console(port - 1, f"aur {mode}")
+                if set(console(port - 1, "rs").splitlines()) != pool:
+                    raise AssertionError("Changing relay-only mode replaced the relay pool")
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as caller:
+                request = text_field(1, target) + text_field(3, public_key)
+                if request_force:
+                    request += integer_field(8, 1)
+                send_framed(caller, raw_field(8, request))
+                reply = parse_fields(ws_recv_binary(device))
+                if mode == "N":
+                    if 12 not in reply:
+                        raise AssertionError("Same-LAN address discovery was not restored")
+                else:
+                    if 9 not in reply:
+                        raise AssertionError("Forced relay was changed to same-LAN address discovery")
+                    punch = parse_fields(reply[9][0])
+                    if punch.get(5) != [1] or punch.get(3) != [2] or punch[2][0].decode() not in pool:
+                        raise AssertionError("Missing forced relay mode or configured relay address")
 
 
 def until(proc, condition, timeout=25):
@@ -144,8 +178,16 @@ def main():
                             and b_address in console(nat_port, command_b)
                             and b_address in console(nat_port, country_us)
                             and a_address in console(nat_port, country_jp))
+                        for command, expected in (
+                            ("test-geo ::ffff:203.0.113.10 ::ffff:192.0.2.7", a_address),
+                            ("test-geo ::ffff:192.0.2.30 ::ffff:192.0.2.31", b_address),
+                        ):
+                            for _ in range(2):  # A round-robin fallback should not pass.
+                                if expected not in console(nat_port, command):
+                                    raise AssertionError(f"Mapped IPv4 routing differs for {command}")
                         if APIMock.received == 0:
                             raise AssertionError("hbbs never fetched the relay list from the API")
+                        check_relay_mode(port, Path(directory, "id_ed25519.pub").read_text().strip())
                         write_geo_country_files(directory, source_country="JP")
                         reply = console(nat_port, "reload-geo")
                         if "reload requested" not in reply:

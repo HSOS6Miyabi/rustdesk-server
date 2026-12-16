@@ -29,13 +29,16 @@ fn main() -> ResultType<()> {
             section.iter().for_each(|(k, v)| common::set_arg(k, v));
         }
     }
-    let mut port = RELAY_PORT;
-    if let Some(v) = common::get_arg_opt("PORT") {
-        let v: i32 = v.parse().unwrap_or_default();
-        if v > 0 {
-            port = v + 1;
-        }
-    }
+    let port = match matches.value_of("port") {
+        Some(port) => port.to_owned(),
+        None => match common::get_arg_opt("PORT") {
+            Some(shared) if !shared.is_empty() => match shared.parse::<u16>()? {
+                0 => RELAY_PORT.to_string(),
+                value => (i32::from(value) + 1).to_string(),
+            },
+            _ => RELAY_PORT.to_string(),
+        },
+    };
     let bind = matches
         .value_of("bind")
         .map(str::to_owned)
@@ -45,10 +48,6 @@ fn main() -> ResultType<()> {
         .value_of("key")
         .map(str::to_owned)
         .unwrap_or_else(|| common::get_arg("KEY"));
-    start_with_bind(
-        bind_addr,
-        matches.value_of("port").unwrap_or(&port.to_string()),
-        &key,
-    )?;
+    start_with_bind(bind_addr, &port, &key)?;
     Ok(())
 }

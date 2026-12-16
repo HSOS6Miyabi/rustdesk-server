@@ -2,7 +2,7 @@
 // https://blog.csdn.net/bytxl/article/details/44344855
 
 use flexi_logger::*;
-use hbb_common::{bail, config::RENDEZVOUS_PORT, ResultType};
+use hbb_common::{config::RENDEZVOUS_PORT, ResultType};
 use hbbs::{common::*, *};
 
 const RMEM: usize = 0;
@@ -28,9 +28,7 @@ fn main() -> ResultType<()> {
     );
     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
-    if port < 3 {
-        bail!("Invalid port");
-    }
+    validate_listener_port(port, 3)?;
     let bind_addr = parse_bind_address(&get_arg("bind"))?;
     let rmem = get_arg("rmem").parse::<usize>().unwrap_or(RMEM);
     let serial: i32 = get_arg("serial").parse().unwrap_or(0);

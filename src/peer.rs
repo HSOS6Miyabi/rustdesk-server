@@ -4,13 +4,13 @@ use hbb_common::{
     bytes::Bytes,
     log,
     rendezvous_proto::*,
-    tokio::sync::{Mutex, RwLock},
+    tokio::sync::{Mutex, OwnedRwLockWriteGuard, RwLock},
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::{HashMap, VecDeque}, net::SocketAddr, sync::Arc, time::Instant};
 
-type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
+type IpBlockMap = HashMap<String, ((VecDeque<Instant>, Instant), (HashMap<String, Instant>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
 lazy_static::lazy_static! {
@@ -26,6 +26,20 @@ pub const IP_BLOCK_DUR: u64 = 60;
 // and every peer entry and punch-request record keeps its own copy.
 pub const MAX_PEER_ID_LEN: usize = 253;
 
+pub(crate) fn record_registration(
+    recent: &mut VecDeque<Instant>, now: Instant, window_seconds: u64, limit: usize,
+) -> bool {
+    // Heartbeats need not go silent for an entire window before old requests age out.
+    while recent.front().is_some_and(|at| now.duration_since(*at).as_secs() >= window_seconds) {
+        recent.pop_front();
+    }
+    if recent.len() >= limit {
+        return false;
+    }
+    recent.push_back(now);
+    true
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PeerInfo {
     #[serde(default)]
@@ -35,13 +49,14 @@ pub(crate) struct PeerInfo {
 pub(crate) struct Peer {
     pub(crate) socket_addr: SocketAddr,
     pub(crate) last_reg_time: Instant,
+    pub(crate) ws_lifetime: Option<std::sync::Weak<()>>,
     pub(crate) guid: Vec<u8>,
     pub(crate) uuid: Bytes,
     pub(crate) pk: Bytes,
     // pub(crate) user: Option<Vec<u8>>,
     pub(crate) info: PeerInfo,
     // pub(crate) disabled: bool,
-    pub(crate) reg_pk: (u32, Instant), // how often register_pk
+    pub(crate) reg_pk: VecDeque<Instant>,
 }
 
 impl Default for Peer {
@@ -49,13 +64,14 @@ impl Default for Peer {
         Self {
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
+            ws_lifetime: None,
             guid: Vec::new(),
             uuid: Bytes::new(),
             pk: Bytes::new(),
             info: Default::default(),
             // user: None,
             // disabled: false,
-            reg_pk: (0, get_expired_time()),
+            reg_pk: VecDeque::new(),
         }
     }
 }
@@ -94,81 +110,81 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn update_pk(
-        &mut self,
-        id: String,
-        peer: LockPeer,
-        addr: SocketAddr,
+        &self,
+        id: &str,
+        peer: &mut Peer,
         uuid: Bytes,
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
-        let (info_str, guid) = {
-            let mut w = peer.write().await;
-            w.socket_addr = addr;
-            w.uuid = uuid.clone();
-            w.pk = pk.clone();
-            w.last_reg_time = Instant::now();
-            w.info.ip = ip;
-            (
-                serde_json::to_string(&w.info).unwrap_or_default(),
-                w.guid.clone(),
-            )
-        };
-        if guid.is_empty() {
-            match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
+        let info = PeerInfo { ip };
+        let info_str = serde_json::to_string(&info).unwrap_or_default();
+        // Publish the new identity and its live route only after SQLite commits.
+        // Otherwise the next registration can look unchanged and silently skip a retry.
+        if peer.guid.is_empty() {
+            match self.db.insert_peer(id, &uuid, &pk, &info_str).await {
                 Err(err) => {
+                    // Never retain an uncommitted placeholder after an insert error.
+                    // Registration waiters recheck membership after taking the lock.
+                    self.map.write().await.remove(id);
                     log::error!("db.insert_peer failed: {}", err);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
-                Ok(guid) => {
-                    peer.write().await.guid = guid;
-                }
+                Ok(guid) => peer.guid = guid,
             }
-        } else {
-            if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
-                log::error!("db.update_pk failed: {}", err);
-                return register_pk_response::Result::SERVER_ERROR;
-            }
-            log::info!("pk updated instead of insert");
+        } else if let Err(err) = self.db.update_pk(&peer.guid, id, &pk, &info_str).await {
+            log::error!("db.update_pk failed: {}", err);
+            return register_pk_response::Result::SERVER_ERROR;
         }
+        peer.uuid = uuid;
+        peer.pk = pk;
+        peer.info = info;
         register_pk_response::Result::OK
     }
 
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
-        let p = self.map.read().await.get(id).cloned();
-        if p.is_some() {
-            return p;
-        } else if let Ok(Some(v)) = self.db.get_peer(id).await {
-            let peer = Peer {
+        self.load(id).await.unwrap_or_else(|err| {
+            log::error!("db.get_peer failed: {}", err);
+            None
+        })
+    }
+
+    async fn load(&self, id: &str) -> ResultType<Option<LockPeer>> {
+        if let Some(peer) = self.get_in_memory(id).await {
+            return Ok(Some(peer));
+        }
+        let Some(v) = self.db.get_peer(id).await? else {
+            return Ok(None);
+        };
+        // Another lookup may have loaded and activated this peer during I/O.
+        let mut map = self.map.write().await;
+        let current = map.entry(id.to_owned()).or_insert_with(|| {
+            Arc::new(RwLock::new(Peer {
                 guid: v.guid,
                 uuid: v.uuid.into(),
                 pk: v.pk.into(),
-                // user: v.user,
                 info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
-                // disabled: v.status == Some(0),
                 ..Default::default()
-            };
-            let peer = Arc::new(RwLock::new(peer));
-            self.map.write().await.insert(id.to_owned(), peer.clone());
-            return Some(peer);
-        }
-        None
+            }))
+        });
+        Ok(Some(current.clone()))
     }
 
     #[inline]
-    pub(crate) async fn get_or(&self, id: &str) -> LockPeer {
-        if let Some(p) = self.get(id).await {
-            return p;
+    pub(crate) async fn registration(&self, id: &str) -> ResultType<OwnedRwLockWriteGuard<Peer>> {
+        loop {
+            let peer = match self.load(id).await? {
+                Some(peer) => peer,
+                None => self.map.write().await.entry(id.to_owned()).or_default().clone(),
+            };
+            // Hold only this peer's writer across SQLite. A failed first insert
+            // removes its placeholder, so a waiter must not write to a detached peer.
+            let guard = peer.clone().write_owned().await;
+            if self.map.read().await.get(id).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
+                return Ok(guard);
+            }
         }
-        let mut w = self.map.write().await;
-        if let Some(p) = w.get(id) {
-            return p.clone();
-        }
-        let tmp = LockPeer::default();
-        w.insert(id.to_owned(), tmp.clone());
-        tmp
     }
 
     #[inline]
@@ -179,5 +195,55 @@ impl PeerMap {
     #[inline]
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbb_common::tokio;
+
+    #[test]
+    fn regular_registration_heartbeats_age_out_without_a_quiet_period() {
+        let start = Instant::now();
+        let mut by_peer = VecDeque::new();
+        let mut by_address = VecDeque::new();
+        for i in 0..100 {
+            let now = start + std::time::Duration::from_secs(i * 5);
+            assert!(record_registration(&mut by_peer, now, 6, 3));
+            assert!(record_registration(&mut by_address, now, IP_BLOCK_DUR, 31));
+        }
+        assert_eq!(by_peer.len(), 2);
+        assert_eq!(by_address.len(), 12);
+        let now = start + std::time::Duration::from_secs(495);
+        assert!(record_registration(&mut by_peer, now, 6, 3));
+        assert!(!record_registration(&mut by_peer, now, 6, 3));
+        assert!(record_registration(&mut by_peer, now + std::time::Duration::from_secs(1), 6, 3));
+    }
+
+    #[tokio::test]
+    async fn failed_insert_drops_the_placeholder_and_waiters_reload_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = PeerMap {
+            map: Default::default(),
+            db: database::Database::new(dir.path().join("test.db").to_str().unwrap()).await.unwrap(),
+        };
+        let id = "concurrent-insert";
+        let mut first = map.registration(id).await.unwrap();
+        // Another writer committed before the initial insert.
+        map.db.insert_peer(id, b"existing", b"persisted", "{}").await.unwrap();
+        let retry = map.registration(id);
+        hbb_common::futures::pin_mut!(retry);
+        assert!(hbb_common::futures::poll!(&mut retry).is_pending());
+        assert_eq!(
+            map.update_pk(id, &mut first,
+                          Bytes::from_static(b"new"), Bytes::from_static(b"new"), "127.0.0.1".into()).await,
+            register_pk_response::Result::SERVER_ERROR
+        );
+        assert!(!map.is_in_memory(id).await);
+        drop(first);
+        let current = retry.await.unwrap();
+        assert_eq!(current.uuid.as_ref(), b"existing");
+        assert_eq!(current.pk.as_ref(), b"persisted");
     }
 }

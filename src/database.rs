@@ -10,7 +10,7 @@ use std::{ops::DerefMut, str::FromStr};
 type Pool = deadpool::managed::Pool<DbPool>;
 
 pub struct DbPool {
-    url: String,
+    options: SqliteConnectOptions,
 }
 
 #[async_trait]
@@ -18,9 +18,7 @@ impl deadpool::managed::Manager for DbPool {
     type Type = SqliteConnection;
     type Error = SqlxError;
     async fn create(&self) -> Result<SqliteConnection, SqlxError> {
-        let mut opt = SqliteConnectOptions::from_str(&self.url).unwrap();
-        opt.log_statements(log::LevelFilter::Debug);
-        SqliteConnection::connect_with(&opt).await
+        SqliteConnection::connect_with(&self.options).await
     }
     async fn recycle(
         &self,
@@ -48,20 +46,21 @@ pub struct Peer {
 
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {
-        if !std::path::Path::new(url).exists() {
-            std::fs::File::create(url).ok();
-        }
-        let n: usize = crate::common::get_arg_or("MAX_DATABASE_CONNECTIONS", "1".to_owned())
-            .parse()
+        let n = crate::common::get_arg_or("MAX_DATABASE_CONNECTIONS", "1".to_owned())
+            .parse::<usize>()
             .unwrap_or(1);
+        if n == 0 {
+            hbb_common::bail!("MAX_DATABASE_CONNECTIONS must be positive");
+        }
         log::debug!("MAX_DATABASE_CONNECTIONS={}", n);
-        let pool = Pool::new(
-            DbPool {
-                url: url.to_owned(),
-            },
-            n,
-        );
-        let _ = pool.get().await?; // test
+        // Parse once (also preserving the shared identity of a :memory: pool).
+        // Let SQLite create missing files instead of treating a URI as a file path.
+        let mut options = SqliteConnectOptions::from_str(url)?;
+        if !url.contains('?') && !url.ends_with(":memory:") {
+            options = options.create_if_missing(true);
+        }
+        options.log_statements(log::LevelFilter::Debug);
+        let pool = Pool::new(DbPool { options }, n);
         let db = Database { pool };
         db.create_tables().await?;
         Ok(db)
@@ -130,7 +129,7 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<()> {
-        sqlx::query!(
+        let updated = sqlx::query!(
             "update peer set id=?, pk=?, info=? where guid=?",
             id,
             pk,
@@ -139,6 +138,9 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        if updated.rows_affected() != 1 {
+            return Err(SqlxError::RowNotFound.into());
+        }
         Ok(())
     }
 }
@@ -146,6 +148,19 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+    #[tokio::test]
+    async fn sqlite_uri_creation_and_explicit_open_mode_are_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.db");
+        let uri = format!("sqlite://{}", path.display());
+        assert!(super::Database::new(&format!("{uri}?mode=invalid")).await.is_err());
+        assert!(super::Database::new(&format!("{uri}?mode=rw")).await.is_err());
+        assert!(!path.exists());
+        let db = super::Database::new(&uri).await.unwrap();
+        assert!(path.exists());
+        assert!(db.get_peer("missing").await.unwrap().is_none());
+    }
+
     #[test]
     fn test_insert() {
         insert();
@@ -153,7 +168,9 @@ mod tests {
 
     #[tokio::main(flavor = "multi_thread")]
     async fn insert() {
-        let db = super::Database::new("test.sqlite3").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        let db = super::Database::new(path.to_str().unwrap()).await.unwrap();
         let mut jobs = vec![];
         for i in 0..10000 {
             let cloned = db.clone();
@@ -175,6 +192,8 @@ mod tests {
             });
             jobs.push(a);
         }
-        hbb_common::futures::future::join_all(jobs).await;
+        for result in hbb_common::futures::future::join_all(jobs).await {
+            result.unwrap();
+        }
     }
 }

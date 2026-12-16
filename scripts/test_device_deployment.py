@@ -9,7 +9,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Thread
 import time
 
 from test_runtime import find_ports
@@ -22,12 +23,17 @@ from test_webrtc_rendezvous import (
 class AuthorizationHandler(BaseHTTPRequestHandler):
     results = {}
     received = []
+    started = Event()
+    release = Event()
     shared_key = "test-internal-device-key"
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         data = json.loads(self.rfile.read(length))
         self.received.append(data)
+        if data["id"] == "deploy-held-registration":
+            self.started.set()
+            self.release.wait(2.5)
         if self.path != "/internal/v1/device/authorize" or self.headers.get("X-RustDesk-Internal-Key") != self.shared_key:
             self.send_response(403)
             result = "DENIED"
@@ -55,6 +61,32 @@ def register_device(port, device_id, uuid, pk):
         raise AssertionError(f"Missing public-key registration reply: {outer!r}")
     result = parse_fields(outer[16][0])
     return result.get(1, [0])[0]
+
+
+def check_slow_registration(port, uuid, pk):
+    """Holding one local API reply must not stall unrelated clients."""
+    waiting, fast = "deploy-held-registration", "deploy-fast-registration"
+    AuthorizationHandler.results.update({waiting: "OK", fast: "OK"})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(register_device, port, waiting, uuid, pk)
+        try:
+            if not AuthorizationHandler.started.wait(3):
+                raise AssertionError("Held registration did not reach the API")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+                conn.settimeout(1.5)
+                conn.sendto(raw_field(6, text_field(1, fast)), ("127.0.0.1", port))
+                try:
+                    reply, _ = conn.recvfrom(4096)
+                except socket.timeout as exc:
+                    raise AssertionError("An API lookup blocked the UDP heartbeat") from exc
+                if 7 not in parse_fields(reply):
+                    raise AssertionError("Unexpected UDP heartbeat response")
+            if register_device(port, fast, uuid, pk) != 0 or pending.done():
+                raise AssertionError("Registrations for different devices were serialized")
+        finally:
+            AuthorizationHandler.release.set()
+        if pending.result() != 0:
+            raise AssertionError("Held registration did not finish after the API replied")
 
 
 def check_ws_revocation(port, uuid, pk):
@@ -132,6 +164,7 @@ def main():
 
                     if register_device(port, taken, uuid, pk) != 3:
                         raise AssertionError("Conflicting device ID was not rejected")
+                    check_slow_registration(port, uuid, pk)
                     check_ws_revocation(port, uuid, pk)
                     ids = [item["id"] for item in AuthorizationHandler.received]
                     if not {unknown, allowed, taken}.issubset(ids):

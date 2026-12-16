@@ -61,6 +61,9 @@ pub async fn start_with_bind(
     port: &str,
     key: &str,
 ) -> ResultType<()> {
+    let port = port.parse::<i32>()?;
+    crate::common::validate_listener_port(port, 1)?;
+    let port = port as u16;
     let key = get_server_sk(key)?;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
@@ -92,10 +95,12 @@ pub async fn start_with_bind(
         BLOCKLIST_FILE,
         BLOCKLIST.read().await.len()
     );
-    let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
     log::info!("Listening on websocket :{}", port2);
+    check_params();
+    // Rebinding a listener must not split the aggregate budget between old and new sessions.
+    let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
     let main_task = async move {
         loop {
             log::info!("Start");
@@ -104,6 +109,7 @@ pub async fn start_with_bind(
                 crate::common::listen_tcp(bind_addr, port2).await?,
                 crate::common::listen_console(bind_addr, port).await?,
                 &key,
+                limiter.clone(),
             )
             .await;
         }
@@ -113,6 +119,19 @@ pub async fn start_with_bind(
         res = main_task => res,
         res = listen_signal => res,
     )
+}
+
+fn parse_bandwidth(value: &str) -> Option<usize> {
+    let bits = value.parse::<f64>().ok()? * 1024. * 1024.;
+    if bits.is_finite() && bits >= 1. && bits < usize::MAX as f64 {
+        Some(bits as usize)
+    } else {
+        None
+    }
+}
+
+fn session_speed(single: usize, limited: usize, restricted: bool) -> f64 {
+    (if restricted { single.min(limited) } else { single }) as f64
 }
 
 fn check_params() {
@@ -130,38 +149,29 @@ fn check_params() {
         .parse::<usize>()
         .unwrap_or(0);
     if tmp > 0 {
-        DOWNGRADE_START_CHECK.store(tmp * 1000, Ordering::SeqCst);
+        DOWNGRADE_START_CHECK.store(tmp.saturating_mul(1000), Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_START_CHECK: {}s",
         DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000
     );
-    let tmp = crate::common::get_arg("LIMIT_SPEED")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        LIMIT_SPEED.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(rate) = parse_bandwidth(&crate::common::get_arg("LIMIT_SPEED")) {
+        LIMIT_SPEED.store(rate, Ordering::SeqCst);
     }
     log::info!(
         "LIMIT_SPEED: {}Mb/s",
         LIMIT_SPEED.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("TOTAL_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        TOTAL_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(rate) = parse_bandwidth(&crate::common::get_arg("TOTAL_BANDWIDTH")) {
+        TOTAL_BANDWIDTH.store(rate, Ordering::SeqCst);
     }
 
     log::info!(
         "TOTAL_BANDWIDTH: {}Mb/s",
         TOTAL_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("SINGLE_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        SINGLE_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(rate) = parse_bandwidth(&crate::common::get_arg("SINGLE_BANDWIDTH")) {
+        SINGLE_BANDWIDTH.store(rate, Ordering::SeqCst);
     }
     log::info!(
         "SINGLE_BANDWIDTH: {}Mb/s",
@@ -264,7 +274,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
             if let Some(v) = fds.next() {
                 if let Ok(v) = v.parse::<usize>() {
                     if v > 0 {
-                        DOWNGRADE_START_CHECK.store(v * 1000, Ordering::SeqCst);
+                        DOWNGRADE_START_CHECK.store(v.saturating_mul(1000), Ordering::SeqCst);
                     }
                 }
             } else {
@@ -273,10 +283,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         }
         Some("limit-speed" | "ls") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        LIMIT_SPEED.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(rate) = parse_bandwidth(v) {
+                    LIMIT_SPEED.store(rate, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -287,11 +295,9 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         }
         Some("total-bandwidth" | "tb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        TOTAL_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                        limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
-                    }
+                if let Some(rate) = parse_bandwidth(v) {
+                    TOTAL_BANDWIDTH.store(rate, Ordering::SeqCst);
+                    limiter.set_speed_limit(rate as _);
                 }
             } else {
                 res = format!(
@@ -302,10 +308,8 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         }
         Some("single-bandwidth" | "sb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        SINGLE_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(rate) = parse_bandwidth(v) {
+                    SINGLE_BANDWIDTH.store(rate, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -348,9 +352,8 @@ async fn io_loop(
     listener2: TcpListener,
     listener_console: Option<TcpListener>,
     key: &str,
+    limiter: Limiter,
 ) {
-    check_params();
-    let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
     loop {
         tokio::select! {
             res = listener.accept() => {
@@ -487,7 +490,17 @@ async fn make_pair(
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
     stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+    // A WebSocket control frame is not a relay request. Continue polling so
+    // tungstenite flushes its pong, without renewing the original deadline.
+    let request = async {
+        loop {
+            match stream.recv().await {
+                Some(Ok(bytes)) if stream.is_ws() && bytes.is_empty() => continue,
+                result => break result,
+            }
+        }
+    };
+    if let Ok(Some(Ok(bytes))) = timeout(30_000, request).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
@@ -556,12 +569,11 @@ async fn relay(
     let mut total_s = 0;
     let mut highest_s = 0;
     let mut downgrade: bool = false;
-    let mut blacked: bool = false;
-    let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
-    let limiter = <Limiter>::new(sb);
-    let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
-    let downgrade_threshold =
-        (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
+    let limiter = <Limiter>::new(session_speed(
+        SINGLE_BANDWIDTH.load(Ordering::SeqCst),
+        LIMIT_SPEED.load(Ordering::SeqCst),
+        listed(&*BLACKLIST.read().await),
+    ));
     let mut timer = interval(Duration::from_secs(3));
     let mut last_recv_time = std::time::Instant::now();
     loop {
@@ -570,11 +582,7 @@ async fn relay(
                 if let Some(Ok(bytes)) = res {
                     last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
-                    if blacked || downgrade {
-                        blacklist_limiter.consume(nb).await;
-                    } else {
-                        limiter.consume(nb).await;
-                    }
+                    limiter.consume(nb).await;
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
@@ -589,11 +597,7 @@ async fn relay(
                 if let Some(Ok(bytes)) = res {
                     last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
-                    if blacked || downgrade {
-                        blacklist_limiter.consume(nb).await;
-                    } else {
-                        limiter.consume(nb).await;
-                    }
+                    limiter.consume(nb).await;
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
@@ -617,7 +621,7 @@ async fn relay(
                 log::info!("{} blocked", ip);
                 break;
             }
-            blacked = listed(&*BLACKLIST.read().await);
+            let blacked = listed(&*BLACKLIST.read().await);
             tm = std::time::Instant::now();
             let speed = total_s / n;
             if speed > highest_s {
@@ -629,9 +633,12 @@ async fn relay(
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
             total_s = 0;
+            let single = SINGLE_BANDWIDTH.load(Ordering::SeqCst);
+            let downgrade_threshold =
+                single as f64 * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100_000.;
             if elapsed > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
                 && !downgrade
-                && total > elapsed * downgrade_threshold
+                && total as f64 > elapsed as f64 * downgrade_threshold
             {
                 downgrade = true;
                 log::info!(
@@ -641,6 +648,10 @@ async fn relay(
                     elapsed
                 );
             }
+            // Keep the same bucket and its outstanding debit across mode changes.
+            limiter.set_speed_limit(session_speed(
+                single, LIMIT_SPEED.load(Ordering::SeqCst), blacked || downgrade,
+            ));
         }
     }
     Ok(())
@@ -649,6 +660,17 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downgrade_never_raises_the_single_session_limit() {
+        assert_eq!(session_speed(8, 32, true), 8.);
+        assert_eq!(session_speed(128, 32, true), 32.);
+        assert_eq!(session_speed(128, 32, false), 128.);
+        assert_eq!(parse_bandwidth("0.5"), Some(524_288));
+        for invalid in ["inf", "NaN", "0", "-1", "0.0000001", "not a number"] {
+            assert_eq!(parse_bandwidth(invalid), None);
+        }
+    }
 
     struct TestStream {
         data: Option<BytesMut>,
@@ -825,6 +847,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
                         tungstenite::Message::Binary(bytes) => {
                             Some(Ok(bytes[..].into())) // to-do: poor performance
                         }
+                        tungstenite::Message::Close(_) => None,
                         _ => Some(Ok(BytesMut::new())),
                     }
                 }

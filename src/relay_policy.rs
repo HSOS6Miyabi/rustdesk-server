@@ -157,6 +157,10 @@ pub(crate) fn select(
     let mut score = 0usize;
     let mut priority = i32::MAX;
     let mut preferred: Vec<&str> = Vec::new();
+    // A dual-stack listener reports IPv4 as ::ffff:a.b.c.d. Match the same
+    // IPv4 CIDRs and country data as an IPv4-only listener.
+    let peer_a = peer_a.to_canonical();
+    let peer_b = peer_b.to_canonical();
     let country_a = geo.country(peer_a);
     let country_b = geo.country(peer_b);
     for node in &policy.nodes {
@@ -236,6 +240,21 @@ mod tests {
             active[counter.load(Ordering::SeqCst).wrapping_sub(1) % active.len()],
         );
         assert!(select(&policy, &CountryDatabase::default(), &[], parsed("127.0.0.1"), parsed("127.0.0.1"), &counter).is_empty());
+    }
+
+    #[test]
+    fn mapped_ipv4_selects_the_same_subnet_on_dual_stack_listeners() {
+        let policy = parse_feed(r#"{"nodes":[
+            {"address":"fallback","priority":10},
+            {"address":"mapped","priority":20,"subnets":["198.51.100.0/24"]}
+        ]}"#).unwrap();
+        let nodes = vec!["fallback".to_owned(), "mapped".to_owned()];
+        let counter = AtomicUsize::new(0);
+        let geo = CountryDatabase::default();
+        assert_eq!(select(&policy, &geo, &nodes, parsed("::ffff:198.51.100.42"),
+                          parsed("2001:db8::1"), &counter), "mapped");
+        assert_eq!(select(&policy, &geo, &nodes, parsed("::1"),
+                          parsed("::ffff:198.51.100.43"), &counter), "mapped");
     }
 
     #[test]

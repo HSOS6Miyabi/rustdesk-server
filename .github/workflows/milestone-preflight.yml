@@ -49,6 +49,12 @@ jobs:
             https://github.com/HSOS6Miyabi/rustdesk-api.git /tmp/rustdesk-api
           echo "RustDesk Server commit: $(git rev-parse HEAD)"
           echo "RustDesk API commit: $(git -C /tmp/rustdesk-api rev-parse HEAD)"
+      - name: Package and verify the companion API GeoIP database
+        working-directory: /tmp/rustdesk-api
+        run: |
+          set -euo pipefail
+          python3 scripts/package_geoip.py
+          python3 scripts/package_geoip.py --verify
       - name: Build and test native API
         working-directory: /tmp/rustdesk-api
         run: |

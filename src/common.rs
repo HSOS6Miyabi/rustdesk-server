@@ -13,6 +13,14 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+pub fn validate_listener_port(port: i32, minimum: i32) -> Result<()> {
+    let maximum = i32::from(u16::MAX) - 2;
+    if !(minimum..=maximum).contains(&port) {
+        hbb_common::bail!("Invalid port: expected {minimum}..={maximum} to accommodate auxiliary listeners");
+    }
+    Ok(())
+}
+
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
     let value = value.trim();
     if value.is_empty() {

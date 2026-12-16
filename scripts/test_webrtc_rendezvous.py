@@ -161,6 +161,37 @@ def check_ws_registration_cleanup(base):
     print("Registered WebSocket connections were released on disconnect.")
 
 
+def check_ws_presence(base):
+    """An old connection must not retire its replacement, or leave a ghost route."""
+    port, device = base + 2, "ws-presence-reconnect"
+    identity = (os.urandom(16), os.urandom(32))
+
+    def online():
+        with ws_upgrade(port) as query:
+            ws_send_binary(query, raw_field(23, text_field(2, device)))
+            reply = parse_fields(ws_recv_binary(query))
+            return bool(parse_fields(reply[24][0])[1][0][0] & 0x80)
+
+    def disconnect(sock):
+        sock.shutdown(socket.SHUT_WR)
+        try:
+            if sock.recv(1):
+                raise AssertionError("Expected EOF for a closed registration")
+        except ConnectionResetError:
+            pass
+
+    with ws_upgrade(port) as previous, ws_upgrade(port) as current:
+        register_ws_target(previous, device, identity)
+        register_ws_target(current, device, identity)
+        disconnect(previous)
+        if not online():
+            raise AssertionError("Disconnecting the old socket lost the new registration")
+        disconnect(current)
+        if online():
+            raise AssertionError("A disconnected WebSocket is still reported online")
+    print("WebSocket presence follows the current connection through a reconnect.")
+
+
 def check_ws_relay_fallback(base, server_key):
     """Use the target registration for direct relay requests and post-punch retries."""
     port = base + 2
@@ -196,6 +227,10 @@ def check_ws_relay_fallback(base, server_key):
                         raise AssertionError("Caller did not receive RelayResponse")
 
             with ws_upgrade(base + 3) as left, ws_upgrade(base + 3) as right:
+                # A client may send a normal WebSocket heartbeat before joining.
+                left.sendall(b"\x89\x80" + os.urandom(4))
+                if recv_exact(left, 2) != b"\x8a\x00":
+                    raise AssertionError("Relay did not answer the pre-join WebSocket ping")
                 join = raw_field(18, text_field(2, relay_id) + text_field(6, server_key))
                 ws_send_binary(left, join)
                 ws_send_binary(right, join)

@@ -196,6 +196,21 @@ The classic scratch image (`rustdesk/rustdesk-server`) contains only the
 binaries and does **not** implement `RELAY`, `ENCRYPTED_ONLY`, `KEY_PUB`, or
 `KEY_PRIV`; those variables are ignored by that image.
 
+### Health checks in this fork's combined image
+
+With the default `/init`, the check requires s6 to report `hbbs`, `hbbr` and
+`api` up, verifies both local WebSocket upgrades, and checks `/api/version`
+on loopback port 21114 (override with `RUSTDESK_HEALTHCHECK_API_PORT`).
+If `/usr/bin/hbbs` or `/usr/bin/hbbr` runs directly as PID 1 instead, only
+that role's WebSocket is checked. Its loopback port is `PORT + 2` for hbbs
+or `PORT + 3` for hbbr, where `PORT` defaults to 21116. Set
+`RUSTDESK_HEALTHCHECK_WS_PORT` to the actual WebSocket port when using a
+non-standard command-line port in split mode. These checks require the
+listeners to accept IPv4 loopback connections.
+
+Direct entrypoints bypass the s6 setup scripts: use `RELAY_SERVERS` or
+`hbbs -r` to advertise a relay, not the image's `RELAY` variable.
+
 ---
 
 ## Examples

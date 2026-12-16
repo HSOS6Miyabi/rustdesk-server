@@ -52,10 +52,32 @@ def fetch_html(port, path):
             raise AssertionError(f"{path} did not return an HTML document")
 
 
+def check_split_health(image, role):
+    """The raw PID 1 must be healthy without s6 or any sibling process."""
+    name = f"rustdesk-split-{role}-{uuid.uuid4().hex[:10]}"
+    docker("run", "--rm", "-d", "--network", "none", "--name", name,
+           "--entrypoint", f"/usr/bin/{role}", "--workdir", "/data",
+           "-e", "PORT=24116", image)
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                docker("exec", name, "/usr/bin/healthcheck.sh")
+                return
+            except subprocess.CalledProcessError:
+                time.sleep(0.5)
+        raise TimeoutError(f"Standalone {role} failed its image healthcheck")
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("Usage: test_container_image.py ghcr.io/owner/image:tag-arch")
     image = sys.argv[1]
+    for role in ("hbbs", "hbbr"):
+        check_split_health(image, role)
     name = "rustdesk-image-test-" + uuid.uuid4().hex[:10]
     started = False
     try:
@@ -84,9 +106,10 @@ def main():
                 fetch_html(ports[21114], "/webclient2/")
                 check_websocket(ports[21118])
                 check_websocket(ports[21119])
+                docker("exec", name, "/usr/bin/healthcheck.sh")
                 print("Combined image passed API, WebClient v2, hbbs, hbbr and WebSocket checks.")
                 return
-            except (OSError, ValueError, AssertionError) as exc:
+            except (OSError, ValueError, AssertionError, subprocess.CalledProcessError) as exc:
                 last_failure = exc
                 time.sleep(1)
         raise TimeoutError(f"Combined image was not ready within 120 seconds: {last_failure}")

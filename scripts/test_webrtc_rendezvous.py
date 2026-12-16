@@ -95,7 +95,7 @@ def ws_upgrade(port):
     sock.sendall(request)
     header = bytearray()
     while b"\r\n\r\n" not in header:
-        header.extend(sock.recv(1))
+        header.extend(recv_exact(sock, 1))
         if len(header) > 8192:
             raise AssertionError("Oversized WebSocket response")
     if b"101 Switching Protocols" not in header:
@@ -132,6 +132,33 @@ def ws_recv_binary(sock):
     if first & 0x0F != 2:
         raise AssertionError(f"Unexpected WebSocket opcode {first & 0x0F}")
     return data
+
+
+def register_ws_target(sock, target):
+    register_pk = (text_field(1, target) + raw_field(2, os.urandom(16))
+                   + raw_field(3, os.urandom(32)))
+    ws_send_binary(sock, raw_field(15, register_pk))
+    response = parse_fields(ws_recv_binary(sock))
+    if 16 not in response or parse_fields(response[16][0]).get(1, [0])[0] != 0:
+        raise AssertionError("WebSocket device registration failed")
+
+
+def check_ws_registration_cleanup(base):
+    """A lost proxy connection must release both halves without a later punch."""
+    for i in range(3):
+        with ws_upgrade(base + 2) as target:
+            register_ws_target(target, f"ws-disconnect-{i}")
+            target.shutdown(socket.SHUT_WR)
+            target.settimeout(3)
+            try:
+                data = target.recv(1)
+            except ConnectionResetError:
+                continue  # The reader closed an unclean WebSocket via RST.
+            except socket.timeout as exc:
+                raise AssertionError("hbbs retained the registered WebSocket after EOF") from exc
+            if data:
+                raise AssertionError("Expected EOF from the disconnected registration")
+    print("Registered WebSocket connections were released on disconnect.")
 
 
 def check_webrtc_signaling(base, server_key):

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from test_webrtc_rendezvous import check_webrtc_signaling
+from test_webrtc_rendezvous import check_webrtc_signaling, check_ws_registration_cleanup
 
 
 def open_port(port, socktype=socket.SOCK_STREAM):
@@ -112,6 +112,7 @@ def main():
             check_websocket(base + 2)
             check_websocket(base + 3)
             check_udp_rendezvous(base)
+            check_ws_registration_cleanup(base)
             public_key=(workpath / "id_ed25519.pub").read_text().strip()
             if not public_key:
                 raise AssertionError("Server generated an empty public key")

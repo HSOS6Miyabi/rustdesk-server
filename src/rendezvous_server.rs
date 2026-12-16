@@ -68,6 +68,7 @@ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungsteni
 struct SafeWsSink {
     sink: WsSink,
     encrypt: Option<Encrypt>,
+    owner: Arc<()>,
 }
 
 struct SafeTcpStreamSink {
@@ -1849,9 +1850,11 @@ impl RendezvousServer {
             )
             .await??;
             let (a, mut b) = ws_stream.split();
+            let owner = Arc::new(());
             sink = Some(Sink::Wss(SafeWsSink {
                 sink: a,
                 encrypt: None,
+                owner: owner.clone(),
             }));
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
@@ -1859,6 +1862,16 @@ impl RendezvousServer {
                         break;
                     }
                 }
+            }
+            // RegisterPk parks the write half in ws_map. Dropping only the
+            // reader leaves the socket open after EOF, errors and idle timeout.
+            // A new connection may already have reused the proxy address.
+            let normalized = try_into_v4(addr);
+            let mut peers = self.ws_map.lock().await;
+            if matches!(peers.get(&normalized), Some(Sink::Wss(peer))
+                if Arc::ptr_eq(&peer.owner, &owner))
+            {
+                peers.remove(&normalized);
             }
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());

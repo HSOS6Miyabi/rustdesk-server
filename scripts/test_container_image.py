@@ -9,6 +9,8 @@ import time
 import urllib.request
 import uuid
 
+from with_peer_registry import client_container_options
+
 
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
@@ -55,7 +57,8 @@ def fetch_html(port, path):
 def check_split_health(image, role):
     """The raw PID 1 must be healthy without s6 or any sibling process."""
     name = f"rustdesk-split-{role}-{uuid.uuid4().hex[:10]}"
-    docker("run", "--rm", "-d", "--network", "none", "--name", name,
+    network = client_container_options() if role == "hbbs" else ["--network", "none"]
+    docker("run", "--rm", "-d", *network, "--name", name,
            "--entrypoint", f"/usr/bin/{role}", "--workdir", "/data",
            "-e", "PORT=24116", image)
     try:
@@ -82,7 +85,9 @@ def main():
     started = False
     try:
         docker(
-            "run", "--rm", "-d", "-P", "--name", name,
+            "run", "--rm", "-d", "--name", name, *client_container_options(),
+            *[item for port in (21114, 21116, 21117, 21118, 21119)
+              for item in ("--publish", f"127.0.0.1::{port}")],
             "-e", "MUST_LOGIN=N",
             "-e", "ENCRYPTED_ONLY=0",
             "-e", "RUSTDESK_API_JWT_KEY=local-integration-test-secret-very-long",

@@ -11,6 +11,8 @@ import time
 import urllib.request
 import uuid
 
+from with_peer_registry import client_container_options, fixture_query
+
 
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.PIPE).strip()
@@ -71,7 +73,8 @@ def state_of(container):
 
 def launch(container, image, api_volume, server_volume):
     docker(
-        "run", "--rm", "-d", "-P", "--name", container,
+        "run", "--rm", "-d", "--name", container, *client_container_options(),
+        *[item for port in (21114, 21116, 21117) for item in ("--publish", f"127.0.0.1::{port}")],
         "--mount", f"type=volume,source={api_volume},target=/app/data",
         "--mount", f"type=volume,source={server_volume},target=/data",
         "-e", "MUST_LOGIN=N",
@@ -95,17 +98,22 @@ def main():
         for name in (api_volume, server_volume):
             docker("volume", "create", name)
             created.append(name)
+        fixture_query("INSERT INTO rustdesk_registry.peer(guid,id,uuid,pk,info) "
+                      "VALUES(decode('010203','hex'),'fixture-persistence',"
+                      "decode('040506','hex'),decode('0708','hex'),'{}')")
         snapshots = []
         for _ in range(2):
             launch(container, image, api_volume, server_volume)
             running = True
             wait_for_services(container)
+            assert fixture_query("SELECT encode(pk,'hex') FROM rustdesk_registry.peer "
+                                 "WHERE id='fixture-persistence'") == "0708"
             snapshots.append(state_of(container))
             docker("rm", "-fv", container)
             running = False
         if snapshots[0] != snapshots[1]:
             raise AssertionError("the API accounts, schema or RustDesk server key changed")
-        print("API SQLite accounts and schema and hbbs identity persisted across container recreation.")
+        print("Independent API fixture accounts, TimescaleDB peer row and hbbs key persisted across container recreation.")
     except Exception:
         if running:
             try:

@@ -1,0 +1,72 @@
+name: Verify disposable RustDesk peer import
+on:
+  pull_request:
+    paths:
+      - .github/workflows/verify-disposable-peer-import.yml
+permissions:
+  contents: read
+jobs:
+  native-import:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Replay exact importer against a private TimescaleDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/with_peer_registry.py python3 - <<'PY'
+          from hashlib import sha256
+          import os
+          from pathlib import Path
+          import re
+          import sqlite3
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+
+          sys.path.insert(0, "scripts")
+          from with_peer_registry import fixture_query
+
+          name = os.environ["RUSTDESK_FIXTURE_DB_CONTAINER"]
+          assert re.fullmatch(r"rustdesk-peer-fixture-[0-9a-f]{12}", name)
+          with TemporaryDirectory(prefix="rustdesk-peer-import-") as tmp:
+              src = Path(tmp) / "peer.db"
+              with sqlite3.connect(src) as db:
+                  db.execute('CREATE TABLE peer (guid BLOB PRIMARY KEY, id TEXT, uuid BLOB, pk BLOB, created_at TEXT, "user" BLOB, status INTEGER, note TEXT, info TEXT)')
+                  db.executemany("INSERT INTO peer VALUES (?,?,?,?,?,?,?,?,?)", [
+                      (b"\x00\x01", "Synthetic-peer", b"\x02\x00", b"\x03\x00",
+                       "2026-12-20T19:30:00.123456+08:00", b"\x04\x00", 7,
+                       "note\twith\nline", '{"name":"fixture"}'),
+                      (b"\x05", "Synthetic-case", b"", b"\xff",
+                       "2026-12-20 11:30:01", None, None, None, "{}"),
+                  ])
+              before = sha256(src.read_bytes()).hexdigest()
+              psql = Path(tmp) / "verified-fixture-psql"
+              psql.write_text("#!/bin/sh\nexec docker exec -i " + name +
+                              " psql -U postgres -d rustdesk_peer_fixture \"$@\"\n")
+              psql.chmod(0o700)
+              cmd = [sys.executable, "tools/migrate_peer_sqlite.py", str(src), "--psql", str(psql)]
+              for stage in ("first import", "exact idempotent replay"):
+                  run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                  assert run.returncode == 0 and run.stdout.strip() == "verified_rows=2", stage
+              assert sha256(src.read_bytes()).hexdigest() == before
+              checks = fixture_query("""SELECT
+                count(*)=2,
+                count(*) FILTER (WHERE id='Synthetic-peer' AND encode(guid,'hex')='0001'
+                  AND encode(uuid,'hex')='0200' AND encode(pk,'hex')='0300'
+                  AND created_at=TIMESTAMPTZ '2026-12-20T11:30:00.123456+00:00'
+                  AND encode(user_id,'hex')='0400' AND status=7
+                  AND note=E'note\\twith\\nline' AND info='{"name":"fixture"}')=1,
+                count(*) FILTER (WHERE id='Synthetic-case' AND user_id IS NULL
+                  AND status IS NULL AND note IS NULL AND encode(pk,'hex')='ff')=1
+                FROM rustdesk_registry.peer""")
+              assert checks == "t|t|t", checks
+              fixture_query("UPDATE rustdesk_registry.peer SET status=8 WHERE id='Synthetic-peer'")
+              changed = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+              assert changed.returncode == 1 and not changed.stdout
+              assert fixture_query("SELECT status FROM rustdesk_registry.peer WHERE id='Synthetic-peer'") == "8"
+              print("Exact SQLite importer: data parity, idempotence, and no overwrite verified")
+          PY

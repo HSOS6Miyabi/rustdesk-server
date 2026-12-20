@@ -29,20 +29,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Verify Rust code
         run: cargo test --locked --lib --tests
+      - name: Verify peer registry identity and cache fail-closed behavior
+        run: |
+          python3 scripts/with_peer_registry.py bash -ec '
+            cargo test --locked --lib database::tests::peer_round_trip_preserves_identity -- --ignored
+            cargo test --locked --lib peer::tests::failed_insert_drops_the_placeholder_and_waiters_reload_the_row -- --ignored
+          '
       - name: Compile executables
         run: cargo build --locked --bins
       - name: Check live rendezvous and relay services
-        run: python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
       - name: Check managed registration with a running hbbs process
-        run: python3 scripts/test_device_deployment.py target/debug/hbbs
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_device_deployment.py target/debug/hbbs
       - name: Check live relay preferences with a running hbbs process
-        run: python3 scripts/test_managed_relays.py target/debug/hbbs
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_managed_relays.py target/debug/hbbs
       - name: Check native control permissions using a running hbbs process
-        run: python3 scripts/test_control_roles.py target/debug/hbbs
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_control_roles.py target/debug/hbbs
       - name: Check optional connection access with a running hbbs process
-        run: python3 scripts/test_connection_access.py target/debug/hbbs
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_connection_access.py target/debug/hbbs
       - name: Check deployment, JWT login, access rules and control roles together
-        run: python3 scripts/test_strict_combination.py target/debug/hbbs
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_strict_combination.py target/debug/hbbs
       - name: Check out the companion API
         uses: actions/checkout@v4
         with:
@@ -63,8 +69,8 @@ jobs:
       - name: Verify registration and authorization with a running companion API
         shell: bash
         run: |
-          python3 scripts/test_real_api_registration.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-registration.log
-          python3 scripts/test_real_api_strict_combination.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-authorization.log
+          python3 scripts/with_peer_registry.py python3 scripts/test_real_api_registration.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-registration.log
+          python3 scripts/with_peer_registry.py python3 scripts/test_real_api_strict_combination.py companion-api/docker-bin/apimain target/debug/hbbs 2>&1 | tee companion-authorization.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

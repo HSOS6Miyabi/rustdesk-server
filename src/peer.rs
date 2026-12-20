@@ -86,21 +86,8 @@ pub(crate) struct PeerMap {
 
 impl PeerMap {
     pub(crate) async fn new() -> ResultType<Self> {
-        let db = get_arg_opt("DB_URL").unwrap_or_else(|| {
-            let mut db = "db_v2.sqlite3".to_owned();
-            #[cfg(all(windows, not(debug_assertions)))]
-            {
-                if let Some(path) = hbb_common::config::Config::icon_path().parent() {
-                    db = format!("{}\\{}", path.to_str().unwrap_or("."), db);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                db = format!("./{db}");
-            }
-            db
-        });
-        log::info!("DB_URL={}", db);
+        let db = get_arg_opt("DB_URL")
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("DB_URL is required for the TimescaleDB peer registry"))?;
         let pm = Self {
             map: Default::default(),
             db: database::Database::new(&db).await?,
@@ -119,7 +106,7 @@ impl PeerMap {
     ) -> register_pk_response::Result {
         let info = PeerInfo { ip };
         let info_str = serde_json::to_string(&info).unwrap_or_default();
-        // Publish the new identity and its live route only after SQLite commits.
+        // Publish the new identity and its live route only after the registry commits.
         // Otherwise the next registration can look unchanged and silently skip a retry.
         if peer.guid.is_empty() {
             match self.db.insert_peer(id, &uuid, &pk, &info_str).await {
@@ -178,7 +165,7 @@ impl PeerMap {
                 Some(peer) => peer,
                 None => self.map.write().await.entry(id.to_owned()).or_default().clone(),
             };
-            // Hold only this peer's writer across SQLite. A failed first insert
+            // Hold only this peer's writer across storage I/O. A failed first insert
             // removes its placeholder, so a waiter must not write to a detached peer.
             let guard = peer.clone().write_owned().await;
             if self.map.read().await.get(id).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
@@ -222,13 +209,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires an explicitly provisioned disposable TimescaleDB via RUSTDESK_TEST_PG"]
     async fn failed_insert_drops_the_placeholder_and_waiters_reload_the_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let url = std::env::var("RUSTDESK_TEST_PG").expect("test database URL must be configured");
         let map = PeerMap {
             map: Default::default(),
-            db: database::Database::new(dir.path().join("test.db").to_str().unwrap()).await.unwrap(),
+            db: database::Database::new(&url).await.unwrap(),
         };
-        let id = "concurrent-insert";
+        let id = &format!("concurrent-insert-{}", uuid::Uuid::new_v4());
         let mut first = map.registration(id).await.unwrap();
         // Another writer committed before the initial insert.
         map.db.insert_peer(id, b"existing", b"persisted", "{}").await.unwrap();

@@ -38,7 +38,7 @@ jobs:
       - name: Compile executable programs
         run: cargo build --locked --bins
       - name: Check live TCP, WebSocket and UDP services
-        run: python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
 
   binaries:
     needs: test
@@ -173,7 +173,7 @@ jobs:
             ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}-${{ matrix.arch }}
             ${{ steps.vars.outputs.dockerhub_image }}:${{ steps.vars.outputs.tag }}-${{ matrix.arch }}
       - name: Run API and RustDesk container integration test
-        run: python3 scripts/test_container_image.py "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}-${{ matrix.arch }}"
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_container_image.py "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}-${{ matrix.arch }}"
 
   manifest:
     needs: container

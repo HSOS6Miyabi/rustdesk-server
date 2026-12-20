@@ -1,0 +1,54 @@
+# hbbs peer registry cutover
+
+This changes the signaling database only. The RustDesk API has a separate
+database, schema, configuration and migration. hbbr does not use this schema.
+Each hbbs registry must still have one active signaling writer: the in-process
+route/cache and its per-peer registration locks are not a distributed cache.
+A shared PostgreSQL endpoint is not authorization to scale hbbs writers.
+
+The registry is an ordinary Postgres table in a TimescaleDB-enabled database.
+Global GUID and exact device ID uniqueness must not depend on a timestamp;
+a time-partitioned hypertable would require the partition key in both unique
+constraints. Protocol IDs can be up to 253 bytes. Existing SQLite VARCHAR
+limits were not enforced, so import uses TEXT without truncation or normalization.
+No new index was needed: cold lookup uses the unique ID index and updates use
+the GUID primary key. The three legacy metadata indexes remain for continuity
+and can be reassessed only against measured operator/consumer workloads.
+
+1. Provision a dedicated hbbs database with TimescaleDB, distinct from the API
+   database. As the dedicated database owner, install the extension and run
+   `psql -X -w -v ON_ERROR_STOP=1 -f migrations/0001_peer_registry.sql` against it.
+   Grant the hbbs runtime login schema USAGE and table SELECT/INSERT/UPDATE only;
+   it needs neither schema ownership nor UPDATE of other databases.
+2. Freeze writes by stopping the old hbbs before taking the final SQLite
+   read-only snapshot. Use the actual existing db_v2.sqlite3 and its associated
+   WAL if present, not a copy of only the main file while writers are active.
+   Leave the old SQLite source and the existing hbbs signing key untouched.
+3. Set the libpq destination through a protected PGSERVICE/pgpass or equivalent;
+   TCP must verify certificate and hostname (PGSSLMODE=verify-full plus trusted
+   root). Run `python3 tools/migrate_peer_sqlite.py /path/to/db_v2.sqlite3`.
+   The importer streams one consistent snapshot, serializes imports against
+   destination writes, validates field types, and inserts only into an empty
+   registry. It compares all nine fields both directions in the same transaction.
+   An exact rerun is accepted; a partial, changed or unrelated destination is
+   rejected without overwrite. Date values without offsets are interpreted as
+   UTC, the SQLite default. Nonrepresentable values are rejected, not truncated.
+4. Configure the new hbbs with the mandatory PostgreSQL DB_URL via a protected
+   service configuration, and a trusted CA via its PostgreSQL connection opts.
+   Do not pass passwords as command-line arguments. TCP always uses VerifyFull
+   regardless of a weaker sslmode supplied in the URL. The runtime rejects
+   SQLite paths and missing TimescaleDB. Keep MAX_DATABASE_CONNECTIONS=1 initially
+   and only tune measured queue wait; each replica's connections must count
+   towards the DB budget.
+5. Before wider rollout, confirm imported existing-ID auth and key behavior,
+   start/restart, cold lookup, new registration, failed writes, IPv4/IPv6 and
+   mixed transport registration; verify the API policy separately. Keep the
+   old SQLite file read-only for provenance, not as a live fallback. Starting
+   an old writer after the PG writer has accepted new changes would split state.
+
+This patch's Rust integration tests take RUSTDESK_TEST_PG only in an explicitly
+provisioned disposable database. Production rollout also needs existing
+native/Compose registration harnesses updated to supply TimescaleDB and
+verified test TLS, Cargo.lock refreshed, and the artifact builds and full tests
+run. API-side test databases are independent and must not be implicitly changed
+by this signaling patch.

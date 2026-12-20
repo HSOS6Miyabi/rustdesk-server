@@ -46,8 +46,8 @@ in the inherited process environment.
 | *(config file)* | `-c`, `--config` | *(none)* | Path to an extra INI config file (see precedence above). |
 | `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. |
 | `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` forces every session through a relay (disables direct/hole‑punched connections). At runtime, send `always-use-relay Y` or `always-use-relay N` to the `hbbs` [loopback console](#runtime-console). |
-| `DB_URL` 🅴 | *(none)* | `./db_v2.sqlite3` | Path/URL of the SQLite database file. See [Database](#database). |
-| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
+| `DB_URL` 🅴 | *(none)* | **Required** | PostgreSQL URL for the hbbs TimescaleDB registry. See [Database](#database). |
+| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Maximum hbbs PostgreSQL pool size. |
 | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
 | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
 
@@ -121,16 +121,11 @@ Use the corresponding configured ports if you changed `PORT`.
 
 ## Database
 
-At runtime the database location comes from **`DB_URL`** (default
-`./db_v2.sqlite3`). If unset, `hbbs` creates the SQLite file in its working
-directory.
-
-> **Do not confuse `DB_URL` with `DATABASE_URL`.** The `DATABASE_URL` entry in
-> the repository's `.env` is used **only at compile time** by `sqlx` to check SQL
-> queries; it is **not** read by the running server. Setting `DATABASE_URL` on a
-> running server has no effect — use `DB_URL`.
-
----
+hbbs requires **`DB_URL`**, a PostgreSQL connection URL pointing at a database
+with the TimescaleDB extension and the peer registry schema. Use protected
+secret injection; remote TCP verifies the database certificate and hostname.
+See [peer registry deployment and legacy SQLite conversion](PEER_REGISTRY_TIMESCALE.md).
+This database is separate from the RustDesk API database. hbbr needs neither.
 
 ## Logging
 

@@ -5,12 +5,12 @@ import os
 import pathlib
 import random
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
+from with_peer_registry import fixture_query
 from test_webrtc_rendezvous import (
     check_webrtc_signaling, check_ws_registration_cleanup, check_ws_relay_fallback,
     check_ws_presence, parse_fields, raw_field, text_field,
@@ -75,9 +75,9 @@ def check_udp_rendezvous(port):
         raise AssertionError(f"Unexpected UDP registration response: {response[:30]!r}")
 
 
-def check_registration_recovery(port, path):
-    """An unsuccessful SQLite write must not be visible, even on a retry."""
-    with sqlite3.connect(path) as db, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+def check_registration_recovery(port):
+    """An unsuccessful registry write must not be visible, even on a retry."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         peer.connect(("127.0.0.1", port))
         peer.settimeout(3)
 
@@ -95,12 +95,16 @@ def check_registration_recovery(port, path):
             if op == "UPDATE":
                 register(device, os.urandom(32), 0)
 
-            db.execute(f"""CREATE TRIGGER test_failed_write BEFORE {op} ON peer
-                         BEGIN SELECT RAISE(ABORT, 'simulated storage error'); END""")
+            fixture_query(f"""CREATE OR REPLACE FUNCTION rustdesk_registry.fixture_failed_write()
+                           RETURNS trigger LANGUAGE plpgsql AS $$
+                           BEGIN RAISE EXCEPTION 'synthetic storage failure'; END $$;
+                           CREATE TRIGGER fixture_failed_write BEFORE {op} ON rustdesk_registry.peer
+                           FOR EACH ROW WHEN (NEW.id = '{device}')
+                           EXECUTE FUNCTION rustdesk_registry.fixture_failed_write();""")
             try:
                 register(device, key, 7)  # SERVER_ERROR
             finally:
-                db.execute("DROP TRIGGER test_failed_write")
+                fixture_query("DROP TRIGGER fixture_failed_write ON rustdesk_registry.peer")
 
             if op == "INSERT":
                 peer.send(raw_field(6, text_field(1, device)))
@@ -108,7 +112,7 @@ def check_registration_recovery(port, path):
                 if parse_fields(reply[7][0]).get(2) != [1]:
                     raise AssertionError("Failed registration was already marked active")
             register(device, key, 0)
-            if db.execute("SELECT pk FROM peer WHERE id=?", (device,)).fetchone() != (key,):
+            if fixture_query(f"SELECT encode(pk,'hex') FROM rustdesk_registry.peer WHERE id='{device}'") != key.hex():
                 raise AssertionError(f"{op} retry was acknowledged but not persisted")
     print("Failed inserts and updates remain retryable and are not published early.")
 
@@ -137,7 +141,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rustdesk-runtime-") as work:
         workpath = pathlib.Path(work)
         env = os.environ.copy()
-        env["DB_URL"] = str(workpath / "db_v2.sqlite3")
+        env["DB_URL"] = os.environ["RUSTDESK_TEST_PG"]
         env["TEST_HBBS"] = "no"
         env["MUST_LOGIN"] = "N"
         check_invalid_config(hbbs, hbbr, work, env)
@@ -172,7 +176,7 @@ def main():
             check_websocket(base + 2)
             check_websocket(base + 3)
             check_udp_rendezvous(base)
-            check_registration_recovery(base, workpath / "db_v2.sqlite3")
+            check_registration_recovery(base)
             check_ws_registration_cleanup(base)
             check_ws_presence(base)
             public_key=(workpath / "id_ed25519.pub").read_text().strip()

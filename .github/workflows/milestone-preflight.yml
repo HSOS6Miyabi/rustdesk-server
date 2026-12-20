@@ -84,18 +84,18 @@ jobs:
           install -m755 target/release/rustdesk-utils docker/rootfs/usr/bin/rustdesk-utils
       - name: Verify separate native API, hbbs and hbbr processes across restarts
         run: |
-          python3 scripts/test_native_stack.py \
+          python3 scripts/with_peer_registry.py python3 scripts/test_native_stack.py \
             /tmp/rustdesk-api/docker-bin/apimain \
             target/release/hbbs target/release/hbbr
       - name: Check registered devices against the real API and hbbs
         run: |
           python3 -m py_compile scripts/test_real_api_registration.py
-          python3 scripts/test_real_api_registration.py \
+          python3 scripts/with_peer_registry.py python3 scripts/test_real_api_registration.py \
             /tmp/rustdesk-api/docker-bin/apimain target/release/hbbs
       - name: Verify JWT and access rules against the actual API and hbbs
         run: |
           python3 -m py_compile scripts/test_real_api_strict_combination.py
-          python3 scripts/test_real_api_strict_combination.py \
+          python3 scripts/with_peer_registry.py python3 scripts/test_real_api_strict_combination.py \
             /tmp/rustdesk-api/docker-bin/apimain target/release/hbbs
       - name: Build combined image without publishing
         run: |
@@ -107,6 +107,6 @@ jobs:
           docker image inspect rustdesk-combined:dev-preflight \
             --format '{{.Os}}/{{.Architecture}}'
       - name: Check running API, hbbs, hbbr and WebSockets
-        run: python3 scripts/test_container_image.py rustdesk-combined:dev-preflight
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_container_image.py rustdesk-combined:dev-preflight
       - name: Verify that API accounts and server keys persist across container recreation
-        run: python3 scripts/test_persistent_container.py rustdesk-combined:dev-preflight
+        run: python3 scripts/with_peer_registry.py python3 scripts/test_persistent_container.py rustdesk-combined:dev-preflight

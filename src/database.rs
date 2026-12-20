@@ -46,6 +46,15 @@ fn peer_registry_connection_options(
 }
 
 #[cfg(unix)]
+fn trusted_socket_directory(owner: u32, group: u32, mode: u32, pg_uid: u32) -> bool {
+    // The PostgreSQL root-group sticky convention protects the socket from
+    // other group writers; group 0 is part of this host's root trust boundary.
+    (owner == 0 || owner == pg_uid)
+        && mode & 0o002 == 0
+        && (mode & 0o020 == 0 || (group == 0 && mode & 0o1000 != 0))
+}
+
+#[cfg(unix)]
 fn verify_peer_registry_socket(dir: &str, port: u16, uid: u32) -> ResultType<()> {
     use std::{
         fs,
@@ -65,16 +74,8 @@ fn verify_peer_registry_socket(dir: &str, port: u16, uid: u32) -> ResultType<()>
     for parent in path.ancestors() {
         let metadata = fs::symlink_metadata(parent)
             .map_err(|_| hbb_common::anyhow::anyhow!("peer registry socket directory unavailable"))?;
-        let mode = metadata.mode();
-        let other_write = mode & 0o002 != 0;
-        let group_write = mode & 0o020 != 0;
-        // Accept the PostgreSQL convention of a root-group sticky directory;
-        // untrusted groups and world-writable ancestors are never accepted.
-        let trusted_root_sticky = metadata.gid() == 0 && mode & 0o1000 != 0;
         if !metadata.is_dir()
-            || (metadata.uid() != 0 && metadata.uid() != uid)
-            || other_write
-            || (group_write && !trusted_root_sticky)
+            || !trusted_socket_directory(metadata.uid(), metadata.gid(), metadata.mode(), uid)
         {
             hbb_common::bail!("peer registry socket has an untrusted directory");
         }
@@ -189,6 +190,22 @@ impl Database {
 mod tests {
     use hbb_common::tokio;
 
+    #[cfg(unix)]
+    #[test]
+    fn local_socket_path_permissions_allow_only_root_or_postgres_owners() {
+        for (owner, group, mode, allowed) in [
+            (0, 0, 0o755, true),
+            (70, 0, 0o1775, true),
+            (70, 70, 0o750, true),
+            (71, 0, 0o1755, false),
+            (70, 70, 0o1775, false),
+            (70, 0, 0o775, false),
+            (70, 0, 0o1777, false),
+        ] {
+            assert_eq!(super::trusted_socket_directory(owner, group, mode, 70), allowed);
+        }
+    }
+
     #[test]
     fn tcp_registry_keeps_verify_full_and_rejects_socket_with_remote_host() {
         let url = "postgres://rustdesk@127.0.0.1:5432/registry?sslmode=disable";
@@ -219,6 +236,15 @@ mod tests {
             .is_err());
         let wrong_uid = (uid.parse::<u32>().unwrap() + 1).to_string();
         assert!(super::peer_registry_connection_options(url, &path, &wrong_uid).is_err());
+        let scratch = std::path::Path::new(&path).parent().unwrap();
+        let alias = scratch.join("socket-alias");
+        assert!(super::peer_registry_connection_options(url, alias.to_str().unwrap(), &uid).is_err());
+        let alternate = "postgres://rustdesk@test.invalid:55433/rustdesk_gate_unix?host=localhost";
+        assert!(super::peer_registry_connection_options(
+            &format!("{alternate}&host=/run/not-the-configured-socket"), &path, &uid
+        ).is_err());
+        let regular_file = "postgres://rustdesk@localhost:55434/rustdesk_gate_unix";
+        assert!(super::peer_registry_connection_options(regular_file, &path, &uid).is_err());
         let db = super::Database::new(url).await.unwrap();
         let socket: bool = sqlx::query_scalar("SELECT inet_client_addr() IS NULL")
             .fetch_one(&db.pool)

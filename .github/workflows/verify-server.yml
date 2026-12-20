@@ -53,12 +53,14 @@ jobs:
               docker stop -t 5 "$cid" >/dev/null || true
               docker rm -fv "$cid" >/dev/null
             fi
-            sudo rm -f -- "$sock/.s.PGSQL.55433" "$sock/.s.PGSQL.55433.lock"
+            sudo rm -f -- "$sock/.s.PGSQL.55433" "$sock/.s.PGSQL.55433.lock" "$sock/.s.PGSQL.55434" "$scratch/socket-alias"
             sudo rmdir -- "$sock" "$scratch"
           }
           trap cleanup EXIT
           sudo chmod 0755 "$scratch"
           sudo install -d -o "$uid" -g 0 -m 1775 "$sock"
+          sudo ln -s "$sock" "$scratch/socket-alias"
+          sudo install -o "$uid" -g 0 -m 0644 /dev/null "$sock/.s.PGSQL.55434"
           cid="$(docker run -d --network none \
             --mount "type=bind,src=$sock,dst=/socket" \
             -e POSTGRES_USER=rustdesk -e POSTGRES_DB=rustdesk_gate_unix \

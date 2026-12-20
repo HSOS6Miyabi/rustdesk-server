@@ -21,6 +21,77 @@ pub struct Peer {
     pub status: Option<i64>,
 }
 
+fn peer_registry_connection_options(
+    url: &str,
+    socket_dir: &str,
+    socket_uid: &str,
+) -> ResultType<PgConnectOptions> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| hbb_common::anyhow::anyhow!("invalid DB_URL"))?;
+    if socket_dir.is_empty() && socket_uid.is_empty() {
+        return Ok(options.ssl_mode(PgSslMode::VerifyFull));
+    }
+    if options.get_host() != "localhost" || options.get_socket().is_some() {
+        hbb_common::bail!("the peer registry Unix socket requires a localhost-only DB_URL");
+    }
+    let uid = socket_uid
+        .parse::<u32>()
+        .ok()
+        .filter(|uid| *uid > 0)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("configure the non-root DB_UNIX_SOCKET_UID"))?;
+    verify_peer_registry_socket(socket_dir, options.get_port(), uid)?;
+    // SQLx dials the explicit UDS path only; it does not fall back to TCP.
+    // TCP configurations never reach this branch and always use VerifyFull.
+    Ok(options.socket(socket_dir).ssl_mode(PgSslMode::Disable))
+}
+
+#[cfg(unix)]
+fn verify_peer_registry_socket(dir: &str, port: u16, uid: u32) -> ResultType<()> {
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+        path::Path,
+    };
+
+    let path = Path::new(dir);
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        hbb_common::bail!("configure an absolute DB_UNIX_SOCKET_DIR");
+    }
+    for parent in path.ancestors() {
+        let metadata = fs::symlink_metadata(parent)
+            .map_err(|_| hbb_common::anyhow::anyhow!("peer registry socket directory unavailable"))?;
+        let mode = metadata.mode();
+        let other_write = mode & 0o002 != 0;
+        let group_write = mode & 0o020 != 0;
+        // Accept the PostgreSQL convention of a root-group sticky directory;
+        // untrusted groups and world-writable ancestors are never accepted.
+        let trusted_root_sticky = metadata.gid() == 0 && mode & 0o1000 != 0;
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != uid)
+            || other_write
+            || (group_write && !trusted_root_sticky)
+        {
+            hbb_common::bail!("peer registry socket has an untrusted directory");
+        }
+    }
+    let socket = fs::symlink_metadata(path.join(format!(".s.PGSQL.{port}")))
+        .map_err(|_| hbb_common::anyhow::anyhow!("peer registry Unix socket unavailable"))?;
+    if !socket.file_type().is_socket() || socket.uid() != uid {
+        hbb_common::bail!("peer registry socket does not match its configured owner");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_peer_registry_socket(_dir: &str, _port: u16, _uid: u32) -> ResultType<()> {
+    hbb_common::bail!("peer registry Unix sockets require a Unix host")
+}
+
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {
         if !url.starts_with("postgresql://") && !url.starts_with("postgres://") {
@@ -32,8 +103,11 @@ impl Database {
         if n == 0 {
             hbb_common::bail!("MAX_DATABASE_CONNECTIONS must be positive");
         }
-        let options = PgConnectOptions::from_str(url).map_err(|_| hbb_common::anyhow::anyhow!("invalid DB_URL"))?
-            .ssl_mode(PgSslMode::VerifyFull)
+        let options = peer_registry_connection_options(
+            url,
+            &crate::common::get_arg_or("DB_UNIX_SOCKET_DIR", String::new()),
+            &crate::common::get_arg_or("DB_UNIX_SOCKET_UID", String::new()),
+        )?
             .application_name("rustdesk-hbbs")
             .disable_statement_logging();
         let pool = PgPoolOptions::new()
@@ -114,6 +188,47 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+
+    #[test]
+    fn tcp_registry_keeps_verify_full_and_rejects_socket_with_remote_host() {
+        let url = "postgres://rustdesk@127.0.0.1:5432/registry?sslmode=disable";
+        let opts = super::peer_registry_connection_options(url, "", "").unwrap();
+        assert!(opts.get_socket().is_none());
+        assert!(matches!(opts.get_ssl_mode(), super::PgSslMode::VerifyFull));
+        assert!(super::peer_registry_connection_options(url, "/run/postgresql", "70").is_err());
+        assert!(super::peer_registry_connection_options(
+            "postgres://rustdesk@localhost/registry", "", "70"
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires a provisioned disposable Unix-only TimescaleDB"]
+    async fn unix_socket_only_registry_checks_owner_and_opens_native_timescale() {
+        use sqlx::ConnectOptions;
+        let path = std::env::var("DB_UNIX_SOCKET_DIR").unwrap();
+        let uid = std::env::var("DB_UNIX_SOCKET_UID").unwrap();
+        assert!(path.starts_with("/run/rd-peer-registry."));
+        let url = "postgres://rustdesk:test-only-password@localhost:55433/rustdesk_gate_unix";
+        let options = super::peer_registry_connection_options(url, &path, &uid).unwrap();
+        assert!(options
+            .ssl_mode(super::PgSslMode::VerifyFull)
+            .connect()
+            .await
+            .is_err());
+        let wrong_uid = (uid.parse::<u32>().unwrap() + 1).to_string();
+        assert!(super::peer_registry_connection_options(url, &path, &wrong_uid).is_err());
+        let db = super::Database::new(url).await.unwrap();
+        let socket: bool = sqlx::query_scalar("SELECT inet_client_addr() IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(socket);
+        let guid = db.insert_peer("socket-fixture", b"", b"", "{}").await.unwrap();
+        let peer = db.get_peer("socket-fixture").await.unwrap().unwrap();
+        assert_eq!(peer.guid, guid);
+    }
 
     #[tokio::test]
     async fn rejects_sqlite_runtime_urls() {

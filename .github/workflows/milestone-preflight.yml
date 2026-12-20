@@ -45,8 +45,12 @@ jobs:
       - name: Fetch the maintained companion API
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch master \
-            https://github.com/HSOS6Miyabi/rustdesk-api.git /tmp/rustdesk-api
+          api_commit=11dab0ac8580eb218daaa59cbc9a576562bcfd28
+          git init -q /tmp/rustdesk-api
+          git -C /tmp/rustdesk-api fetch --depth 1 \
+            https://github.com/HSOS6Miyabi/rustdesk-api.git "$api_commit"
+          git -C /tmp/rustdesk-api checkout --detach FETCH_HEAD
+          test "$(git -C /tmp/rustdesk-api rev-parse HEAD)" = "$api_commit"
           echo "RustDesk Server commit: $(git rev-parse HEAD)"
           echo "RustDesk API commit: $(git -C /tmp/rustdesk-api rev-parse HEAD)"
       - name: Package and verify the companion API GeoIP database

@@ -39,7 +39,16 @@ and can be reassessed only against measured operator/consumer workloads.
    regardless of a weaker sslmode supplied in the URL. The runtime rejects
    SQLite paths and missing TimescaleDB. Keep MAX_DATABASE_CONNECTIONS=1 initially
    and only tune measured queue wait; each replica's connections must count
-   towards the DB budget.
+   towards the DB budget. For a same-host Unix socket only, set
+   `DB_UNIX_SOCKET_DIR=/run/postgresql` (or the verified local directory) and
+   `DB_UNIX_SOCKET_UID` to the PostgreSQL socket file owner UID. Use
+   `localhost` as the `DB_URL` hostname and preserve the actual port, database,
+   and runtime credentials. Bind the socket directory read-only into a
+   container. The path must be controlled by root or that PostgreSQL UID,
+   with no world-writable parents; any group-writable directory must be
+   root-group-owned and sticky. Never use an untrusted group or shared tmp
+   directory. The driver dials only this Unix socket in that mode. If it is
+   missing or mismatched, startup fails, with no TCP fallback.
 5. Before wider rollout, confirm imported existing-ID auth and key behavior,
    start/restart, cold lookup, new registration, failed writes, IPv4/IPv6 and
    mixed transport registration; verify the API policy separately. Keep the

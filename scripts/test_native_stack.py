@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Start the complete API/hbbs/hbbr stack as native processes and verify restart persistence."""
 
+import json
 import pathlib
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+
+from with_peer_registry import api_fixture_sql, provision_api_fixture
 
 from test_runtime import (
     check_tcp, check_udp_rendezvous, check_websocket, find_ports,
@@ -69,19 +71,14 @@ def wait_until_ready(processes, api_port, server_port):
     raise TimeoutError(f"native stack did not become healthy: {last_error}")
 
 
-def database_snapshot(database_path):
-    if not database_path.exists():
-        raise AssertionError("native API database was not created")
-    with sqlite3.connect(str(database_path)) as connection:
-        admin = connection.execute(
-            "SELECT id, password FROM users WHERE username = 'admin'"
-        ).fetchone()
-        version = connection.execute(
-            "SELECT version FROM versions ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if not admin or not admin[1] or not version or version[0] < 282:
-            raise AssertionError("native API accounts or version 282 schema are missing")
-        return admin, version
+def database_snapshot():
+    admin = json.loads(api_fixture_sql(
+        "SELECT json_build_array(id,password) FROM users WHERE username = 'admin'"
+    ) or "null")
+    version = api_fixture_sql("SELECT version FROM versions ORDER BY id DESC LIMIT 1")
+    if not admin or not admin[1] or not version or int(version) < 282:
+        raise AssertionError("native API accounts or version 282 schema are missing")
+    return admin, int(version)
 
 
 def main():
@@ -120,6 +117,7 @@ def main():
             yaml.replace(expected, f'api-addr: "127.0.0.1:{api_port}"')
         )
         env = __import__("os").environ.copy()
+        env.update(provision_api_fixture())
         env["MUST_LOGIN"] = "N"
         env["RUSTDESK_API_JWT_KEY"] = "native-test-jwt-secret-with-sufficient-length"
         env["TEST_HBBS"] = "no"
@@ -140,7 +138,7 @@ def main():
                 check_websocket(server_port + 2)
                 check_websocket(server_port + 3)
                 check_udp_rendezvous(server_port)
-                current_database = database_snapshot(api_work / "data/rustdeskapi.db")
+                current_database = database_snapshot()
                 public_key = (server_work / "id_ed25519.pub").read_bytes()
                 if len(public_key) < 20:
                     raise AssertionError("native hbbs identity was not generated")

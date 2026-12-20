@@ -64,8 +64,8 @@ jobs:
           cid="$(docker run -d --network none \
             --mount "type=bind,src=$sock,dst=/socket" \
             -e POSTGRES_USER=rustdesk -e POSTGRES_DB=rustdesk_gate_unix \
-            -e POSTGRES_PASSWORD=test-only-password -e TIMESCALEDB_TELEMETRY=off \
-            "$image" -c listen_addresses='' -c unix_socket_directories=/socket -c port=55433)"
+            -e POSTGRES_PASSWORD=test-only-password -e TIMESCALEDB_TELEMETRY=off -e PGPORT=55433 \
+            "$image" -c listen_addresses='' -c unix_socket_directories=/var/run/postgresql,/socket -c port=55433)"
           pg=(docker exec -i "$cid" psql -X -w -v ON_ERROR_STOP=1 -h /socket -p 55433 -U rustdesk -d rustdesk_gate_unix)
           for attempt in {1..45}; do
             if docker logs "$cid" 2>&1 | grep -F 'PostgreSQL init process complete; ready for start up' >/dev/null &&

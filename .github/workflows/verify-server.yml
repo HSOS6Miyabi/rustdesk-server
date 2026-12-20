@@ -39,6 +39,40 @@ jobs:
         run: cargo build --locked --bins
       - name: Check live rendezvous and relay services
         run: python3 scripts/with_peer_registry.py python3 scripts/test_runtime.py target/debug/hbbs target/debug/hbbr
+      - name: Verify native Unix-only TimescaleDB peer registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=timescale/timescaledb:2.32.3-pg18
+          uid="$(docker run --rm --network none --entrypoint id "$image" -u postgres)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ ]]
+          scratch="$(sudo mktemp -d /run/rd-peer-registry.XXXXXX)"
+          sock="$scratch/socket"
+          cleanup() {
+            if [[ -n "${cid:-}" ]]; then docker rm -fv "$cid" >/dev/null; fi
+            sudo rmdir -- "$sock" "$scratch"
+          }
+          trap cleanup EXIT
+          sudo chmod 0755 "$scratch"
+          sudo install -d -o "$uid" -g 0 -m 1775 "$sock"
+          cid="$(docker run -d --network none \
+            --mount "type=bind,src=$sock,dst=/socket" \
+            -e POSTGRES_USER=rustdesk -e POSTGRES_DB=rustdesk_gate_unix \
+            -e POSTGRES_PASSWORD=test-only-password -e TIMESCALEDB_TELEMETRY=off \
+            "$image" -c listen_addresses='' -c unix_socket_directories=/socket -c port=55433)"
+          pg=(docker exec -i "$cid" psql -X -w -v ON_ERROR_STOP=1 -h /socket -p 55433 -U rustdesk -d rustdesk_gate_unix)
+          for attempt in {1..45}; do
+            if docker logs "$cid" 2>&1 | grep -F 'PostgreSQL init process complete; ready for start up' >/dev/null &&
+                "${pg[@]}" -qAt -c 'SELECT 1' </dev/null >/dev/null 2>&1; then
+              break
+            fi
+            if [[ "$attempt" == 45 ]]; then docker logs --tail 25 "$cid"; exit 1; fi
+            sleep 1
+          done
+          "${pg[@]}" -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
+          "${pg[@]}" < migrations/0001_peer_registry.sql
+          DB_UNIX_SOCKET_DIR="$sock" DB_UNIX_SOCKET_UID="$uid" \
+            cargo test --locked --lib database::tests::unix_socket_only_registry_checks_owner_and_opens_native_timescale -- --ignored
       - name: Check managed registration with a running hbbs process
         run: python3 scripts/with_peer_registry.py python3 scripts/test_device_deployment.py target/debug/hbbs
       - name: Check live relay preferences with a running hbbs process

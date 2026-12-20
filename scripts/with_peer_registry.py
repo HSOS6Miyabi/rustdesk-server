@@ -14,6 +14,8 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "timescale/timescaledb:2.32.3-pg18"
 DATABASE = "rustdesk_peer_fixture"
+API_DATABASE = "rustdesk_api_fixture"
+API_USER = "rustdesk_test_api"
 PEER = "rustdesk_test_peer"
 MOUNT_CA = "/rustdesk-peer-fixture-ca.pem"
 
@@ -26,13 +28,15 @@ def docker(*args, **kwargs):
     return command("docker", *args, **kwargs)
 
 
-def fixture_query(sql):
+def fixture_query(sql, *, database=DATABASE):
     """Run trusted integration-fixture SQL only, never against runtime DB_URL."""
+    if database not in (DATABASE, API_DATABASE):
+        raise RuntimeError("unsafe fixture database name")
     name = os.environ["RUSTDESK_FIXTURE_DB_CONTAINER"]
     if not name.startswith("rustdesk-peer-fixture-") or len(name) != len("rustdesk-peer-fixture-") + 12:
         raise RuntimeError("unsafe fixture DB container name")
     return docker("exec", "-i", name, "psql", "-X", "-w", "-qAt", "-U", "postgres", "-d",
-                  DATABASE, "-v", "ON_ERROR_STOP=1", input=sql, capture_output=True).stdout.strip()
+                  database, "-v", "ON_ERROR_STOP=1", input=sql, capture_output=True).stdout.strip()
 
 
 def client_container_options():

@@ -14,6 +14,9 @@ services:
         target: /data
     environment:
       RELAY_SERVERS: "${RUSTDESK_RELAY_SERVERS:?Set the reachable native relay address}"
+      DB_URL: "${DB_URL:?Set the hbbs TimescaleDB connection URL}"
+      DB_UNIX_SOCKET_DIR: "${DB_UNIX_SOCKET_DIR:-}"
+      DB_UNIX_SOCKET_UID: "${DB_UNIX_SOCKET_UID:-}"
     ulimits:
       nofile:
         soft: 16777216

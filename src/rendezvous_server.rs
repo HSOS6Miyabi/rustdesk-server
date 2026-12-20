@@ -62,7 +62,7 @@ enum Data {
     CountryData(geoip_country::CountryDatabase),
 }
 
-// Keep HTTP authorization and SQLite off the shared listener loop. Queue a
+// Keep HTTP authorization and TimescaleDB operations off the shared listener loop. Queue a
 // bounded amount of work and preserve arrival order for each device.
 const MAX_UDP_REGISTRATIONS: usize = 32;
 type UdpRegistration = (RegisterPk, SocketAddr);

@@ -1,6 +1,7 @@
 use clap::App;
 mod common;
 mod relay_server;
+mod diag_log;
 use flexi_logger::*;
 use hbb_common::{config::RELAY_PORT, ResultType};
 use relay_server::*;
@@ -8,9 +9,7 @@ mod version;
 
 fn main() -> ResultType<()> {
     let _logger = Logger::try_with_env_or_str("info")?
-        .log_to_stdout()
-        .format(opt_format)
-        .write_mode(WriteMode::Async)
+        .log_to_writer(Box::new(diag_log::bounded_stdout(opt_format)?))
         .start()?;
     let args = format!(
         "-b, --bind=[IP] 'Sets the IP address to bind to (default: all interfaces)'

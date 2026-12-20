@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run tests with a short-lived TimescaleDB container and verified fixture TLS."""
 import argparse
+import base64
 import contextlib
 import os
 from pathlib import Path
@@ -37,6 +38,46 @@ def fixture_query(sql, *, database=DATABASE):
         raise RuntimeError("unsafe fixture DB container name")
     return docker("exec", "-i", name, "psql", "-X", "-w", "-qAt", "-U", "postgres", "-d",
                   database, "-v", "ON_ERROR_STOP=1", input=sql, capture_output=True).stdout.strip()
+
+
+def provision_api_fixture(*, in_container=False):
+    """Create the companion's own DB/role in the already isolated fixture container."""
+    name = os.environ["RUSTDESK_FIXTURE_DB_CONTAINER"]
+    password = secrets.token_hex(24)
+    fixture_query(f"CREATE ROLE {API_USER} LOGIN PASSWORD '{password}'")
+    fixture_query(f"CREATE DATABASE {API_DATABASE} OWNER {API_USER}")
+    fixture_query("CREATE EXTENSION IF NOT EXISTS timescaledb", database=API_DATABASE)
+    port = "5432"
+    if not in_container:
+        port = docker("port", name, "5432/tcp", capture_output=True).stdout.strip().rsplit(":", 1)[1]
+    return {
+        "RUSTDESK_API_GORM_TYPE": "postgresql",
+        "RUSTDESK_API_POSTGRESQL_HOST": name if in_container else "127.0.0.1",
+        "RUSTDESK_API_POSTGRESQL_PORT": port,
+        "RUSTDESK_API_POSTGRESQL_USER": API_USER,
+        "RUSTDESK_API_POSTGRESQL_PASSWORD": password,
+        "RUSTDESK_API_POSTGRESQL_DBNAME": API_DATABASE,
+        "RUSTDESK_API_POSTGRESQL_SSLMODE": "verify-full",
+        "PGSSLROOTCERT": MOUNT_CA if in_container else os.environ["RUSTDESK_FIXTURE_DB_CA"],
+    }
+
+
+def api_fixture_sql(sql, *parameters):
+    """Execute constant test SQL against the disposable API DB; never use an external DSN."""
+    fields = sql.split("?")
+    if len(fields) != len(parameters) + 1:
+        raise ValueError("unexpected fixture SQL parameter count")
+    pieces = [fields[0]]
+    for value, suffix in zip(parameters, fields[1:]):
+        if isinstance(value, str):
+            encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+            pieces.append(f"convert_from(decode('{encoded}','base64'),'UTF8')")
+        elif type(value) is int:
+            pieces.append(str(value))
+        else:
+            raise TypeError("unsupported fixture SQL parameter type")
+        pieces.append(suffix)
+    return fixture_query("".join(pieces), database=API_DATABASE)
 
 
 def client_container_options():

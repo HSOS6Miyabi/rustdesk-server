@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: HSOS6Miyabi/rustdesk-api
-          ref: master
+          ref: 11dab0ac8580eb218daaa59cbc9a576562bcfd28
           path: companion-api
           persist-credentials: false
       - uses: actions/setup-go@v5

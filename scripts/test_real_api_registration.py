@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ from urllib.request import Request, urlopen
 from test_device_deployment import register_device, wait_for_port
 from test_native_stack import available_tcp_port, start_process, stop_process
 from test_runtime import find_ports
+from with_peer_registry import api_fixture_sql, provision_api_fixture
 
 
 def post_json(base, path, payload, token=None, internal_key=None):
@@ -63,45 +63,39 @@ def wait_for_api(base, process):
     raise TimeoutError("RustDesk API did not become ready")
 
 
-def create_login_session(db_path):
-    # The token is inserted into an isolated, newly migrated SQLite database.
-    # This exercises the real session authorization middleware without any external credentials.
+def create_login_session():
+    # Exercise the real authorization middleware with a disposable session.
     token = secrets.token_urlsafe(36)
-    with sqlite3.connect(db_path, timeout=15) as db:
-        db.execute("PRAGMA busy_timeout = 10000")
-        row = db.execute("SELECT id FROM users WHERE username = ?", ("admin",)).fetchone()
-        version = db.execute(
-            "SELECT version FROM versions ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if row is None or version is None or version[0] < 282:
-            raise AssertionError("API initialization and migrations did not finish")
-        admin_id = row[0]
-        db.execute(
-            "INSERT INTO user_tokens (user_id, token, expired_at) VALUES (?, ?, ?)",
-            (admin_id, token, int(time.time()) + 1800),
-        )
+    owner = api_fixture_sql("SELECT id FROM users WHERE username = 'admin'")
+    version = api_fixture_sql("SELECT version FROM versions ORDER BY id DESC LIMIT 1")
+    if not owner or not version or int(version) < 282:
+        raise AssertionError("API initialization and migrations did not finish")
+    admin_id = int(owner)
+    api_fixture_sql(
+        "INSERT INTO user_tokens (user_id,token,expired_at) VALUES (?,?,?)",
+        admin_id, token, int(time.time()) + 1800,
+    )
     return admin_id, token
 
 
-def update_approval(db_path, device_id, status):
-    with sqlite3.connect(db_path, timeout=15) as db:
-        result = db.execute(
-            "UPDATE device_deployments SET status = ? WHERE device_id = ?",
-            (status, device_id),
-        )
-        if result.rowcount != 1:
-            raise AssertionError("Deployment record was not saved")
+def update_approval(device_id, status):
+    count = api_fixture_sql(
+        "WITH changed AS (UPDATE device_deployments SET status = ? WHERE device_id = ? "
+        "RETURNING 1) SELECT count(*) FROM changed",
+        status, device_id,
+    )
+    if count != "1":
+        raise AssertionError("Deployment record was not saved")
     return status
 
 
-def check_saved_deployment(db_path, device_id, uuid, public_key, owner_id):
-    with sqlite3.connect(db_path, timeout=15) as db:
-        row = db.execute(
-            "SELECT uuid, public_key, owner_user_id, status "
-            "FROM device_deployments WHERE device_id = ?", (device_id,),
-        ).fetchone()
-        if row != (uuid, public_key, owner_id, "approved"):
-            raise AssertionError("API saved a different deployment identity or owner")
+def check_saved_deployment(device_id, uuid, public_key, owner_id):
+    row = json.loads(api_fixture_sql(
+        "SELECT json_build_array(uuid,public_key,owner_user_id,status) "
+        "FROM device_deployments WHERE device_id = ?", device_id,
+    ) or "null")
+    if row != [uuid, public_key, owner_id, "approved"]:
+        raise AssertionError("API saved a different deployment identity or owner")
 
 
 def main():
@@ -151,6 +145,7 @@ def main():
             encoding="utf-8",
         )
         env = os.environ.copy()
+        env.update(provision_api_fixture())
         env.update({
             "REQUIRE_DEVICE_DEPLOYMENT": "Y",
             "RUSTDESK_API_INTERNAL_KEY": key,
@@ -168,8 +163,7 @@ def main():
             processes["api"] = api
             streams.append(log)
             wait_for_api(base, api)
-            database = api_work / "data/rustdeskapi.db"
-            owner_id, token = create_login_session(database)
+            owner_id, token = create_login_session()
 
             server, log = start_process(
                 hbbs_binary,
@@ -192,7 +186,7 @@ def main():
                 raise AssertionError("Deployment endpoint accepted an invalid access token")
             require_result(base, "/api/devices/deploy", identity, 200,
                            "OK", token=token)
-            check_saved_deployment(database, device_id, uuid, public_key, owner_id)
+            check_saved_deployment(device_id, uuid, public_key, owner_id)
             require_result(base, "/api/devices/deploy", identity, 200,
                            "OK", token=token)
             require_result(base, "/internal/v1/device/authorize", identity, 200,
@@ -208,14 +202,14 @@ def main():
             if register_device(hbbs_port, device_id, uuid_bytes, os.urandom(32)) != 3:
                 raise AssertionError("Registration accepted a conflicting public key")
 
-            update_approval(database, device_id, "revoked")
+            update_approval(device_id, "revoked")
             require_result(base, "/api/devices/deploy", identity, 200,
                            "ID_TAKEN", token=token)
             require_result(base, "/internal/v1/device/authorize", identity, 200,
                            "ID_TAKEN", internal_key=key)
             if register_device(hbbs_port, device_id, uuid_bytes, pk_bytes) != 3:
                 raise AssertionError("Revoked device registered again")
-            update_approval(database, device_id, "approved")
+            update_approval(device_id, "approved")
             if register_device(hbbs_port, device_id, uuid_bytes, pk_bytes) != 0:
                 raise AssertionError("Reapproved device failed to register")
 

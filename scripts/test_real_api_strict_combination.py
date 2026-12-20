@@ -10,7 +10,6 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,7 @@ from test_device_deployment import register_device, wait_for_port
 from test_native_stack import available_tcp_port, start_process, stop_process
 from test_real_api_registration import post_json, wait_for_api
 from test_runtime import find_ports
+from with_peer_registry import api_fixture_sql, provision_api_fixture
 from test_webrtc_rendezvous import (
     integer_field, parse_fields, raw_field, send_framed, text_field,
     ws_recv_binary, ws_send_binary, ws_upgrade,
@@ -47,39 +47,32 @@ def jwt(user_id, secret):
     return message + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
 
 
-def seed_sessions(db_path, jwt_secret):
-    # Both login passwords exist only in the temporary database and in memory.
+def seed_sessions():
+    # Fixture-only credentials exercise the actual legacy-to-bcrypt login migration.
     admin_password = secrets.token_urlsafe(17)
     viewer_password = secrets.token_urlsafe(17)
 
     def legacy_fixture_hash(value):
         return hashlib.md5((value + "rustdesk-api").encode()).hexdigest()
 
-    with sqlite3.connect(db_path, timeout=15) as db:
-        db.execute("PRAGMA busy_timeout = 10000")
-        admin = db.execute(
-            "SELECT id FROM users WHERE username = 'admin'"
-        ).fetchone()
-        version = db.execute(
-            "SELECT version FROM versions ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if admin is None or version is None or version[0] < 282:
-            raise AssertionError("API administrator or required database schema is missing")
-        admin_id = admin[0]
-        db.execute(
-            "UPDATE users SET password = ? WHERE id = ?",
-            (legacy_fixture_hash(admin_password), admin_id),
-        )
-        viewer_id = db.execute(
-            "INSERT INTO users (username, password, status, is_admin) "
-            "VALUES (?, ?, 1, 0)",
-            ("integration-viewer", legacy_fixture_hash(viewer_password)),
-        ).lastrowid
-        invalid_signature = jwt(viewer_id, secrets.token_urlsafe(32))
-        db.execute(
-            "INSERT INTO user_tokens (user_id, token, expired_at) VALUES (?, ?, ?)",
-            (viewer_id, invalid_signature, int(time.time()) + 1800),
-        )
+    owner = api_fixture_sql("SELECT id FROM users WHERE username = 'admin'")
+    version = api_fixture_sql("SELECT version FROM versions ORDER BY id DESC LIMIT 1")
+    if not owner or not version or int(version) < 282:
+        raise AssertionError("API administrator or required database schema is missing")
+    admin_id = int(owner)
+    api_fixture_sql(
+        "UPDATE users SET password = ? WHERE id = ?",
+        legacy_fixture_hash(admin_password), admin_id,
+    )
+    viewer_id = int(api_fixture_sql(
+        "INSERT INTO users (username,password,status,is_admin) VALUES (?,?,1,false) RETURNING id",
+        "integration-viewer", legacy_fixture_hash(viewer_password),
+    ))
+    invalid_signature = jwt(viewer_id, secrets.token_urlsafe(32))
+    api_fixture_sql(
+        "INSERT INTO user_tokens (user_id,token,expired_at) VALUES (?,?,?)",
+        viewer_id, invalid_signature, int(time.time()) + 1800,
+    )
     return admin_id, viewer_id, admin_password, viewer_password, invalid_signature
 
 
@@ -97,43 +90,38 @@ def login_api(base, username, password):
     return token
 
 
-def check_login_sessions(db_path, issued):
-    with sqlite3.connect(db_path, timeout=15) as db:
-        for username, token in issued:
-            row = db.execute(
-                "SELECT user_id, expired_at FROM user_tokens WHERE token = ?",
-                (token,),
-            ).fetchone()
-            user = db.execute(
-                "SELECT id, password FROM users WHERE username = ?", (username,),
-            ).fetchone()
-            if row is None or user is None or row[0] != user[0] or row[1] <= time.time():
-                raise AssertionError(f"API did not save an active session for {username}")
-            if not user[1].startswith("$2"):
-                raise AssertionError(f"API password hash upgrade did not finish for {username}")
+def check_login_sessions(issued):
+    for username, token in issued:
+        row = json.loads(api_fixture_sql(
+            "SELECT json_build_array(user_id,expired_at) FROM user_tokens WHERE token = ?", token,
+        ) or "null")
+        user = json.loads(api_fixture_sql(
+            "SELECT json_build_array(id,password) FROM users WHERE username = ?", username,
+        ) or "null")
+        if row is None or user is None or row[0] != user[0] or row[1] <= time.time():
+            raise AssertionError(f"API did not save an active session for {username}")
+        if not user[1].startswith("$2"):
+            raise AssertionError(f"API password hash upgrade did not finish for {username}")
 
 
-def set_viewer_rule(db_path, viewer_id, effect):
-    with sqlite3.connect(db_path, timeout=15) as db:
-        db.execute(
-            "INSERT INTO access_rules "
-            "(name, source_type, source_id, target_type, target_id, effect, enabled) "
-            "VALUES (?, 'user', ?, 'device', ?, ?, 1)",
-            (f"Viewer {effect}", viewer_id, DEVICE, effect),
-        )
+def set_viewer_rule(viewer_id, effect):
+    api_fixture_sql(
+        "INSERT INTO access_rules "
+        "(name,source_type,source_id,target_type,target_id,effect,enabled) "
+        "VALUES (?,'user',?,'device',?,?,true)",
+        f"Viewer {effect}", str(viewer_id), DEVICE, effect,
+    )
 
 
-def assign_control_role(db_path):
-    with sqlite3.connect(db_path, timeout=15) as db:
-        role_id = db.execute(
-            "INSERT INTO control_roles (name, keyboard, clipboard, file, usb) "
-            "VALUES (?, 1, 2, 1, 2)",
-            ("Integration restrictions",),
-        ).lastrowid
-        db.execute(
-            "INSERT INTO control_role_assignments (target_type, target_id, role_id) "
-            "VALUES ('device', ?, ?)", (DEVICE, role_id),
-        )
+def assign_control_role():
+    role_id = int(api_fixture_sql(
+        "INSERT INTO control_roles (name,keyboard,clipboard,file,usb) "
+        "VALUES (?,1,2,1,2) RETURNING id", "Integration restrictions",
+    ))
+    api_fixture_sql(
+        "INSERT INTO control_role_assignments (target_type,target_id,role_id) "
+        "VALUES ('device',?,?)", DEVICE, role_id,
+    )
 
 
 def verify_internal_control_api(base, key):
@@ -188,6 +176,7 @@ def main():
             encoding="utf-8",
         )
         env = os.environ.copy()
+        env.update(provision_api_fixture())
         env.update({
             "TEST_HBBS": "no",
             "MUST_LOGIN": "Y",
@@ -211,10 +200,7 @@ def main():
             processes["api"] = api
             streams.append(log)
             wait_for_api(base, api)
-            db_path = api_work / "data/rustdeskapi.db"
-            _, viewer_id, admin_password, viewer_password, invalid_token = seed_sessions(
-                db_path, jwt_secret,
-            )
+            _, viewer_id, admin_password, viewer_password, invalid_token = seed_sessions()
             failed_status, failed_login = post_json(base, "/api/login", {
                 "username": "integration-viewer", "password": "invalid-password",
                 "type": "account",
@@ -223,7 +209,7 @@ def main():
                 raise AssertionError("API issued a session for the incorrect password")
             admin_token = login_api(base, "admin", admin_password)
             viewer_token = login_api(base, "integration-viewer", viewer_password)
-            check_login_sessions(db_path, [
+            check_login_sessions([
                 ("admin", admin_token), ("integration-viewer", viewer_token),
             ])
             status, response = post_json(
@@ -232,7 +218,7 @@ def main():
             if status != 200 or response.get("result") != "OK":
                 raise AssertionError(f"Authenticated API deployment rejected: {status}/{response}")
 
-            assign_control_role(db_path)
+            assign_control_role()
             verify_internal_control_api(base, internal_key)
 
             server, log = start_process(
@@ -335,14 +321,14 @@ def main():
                 websocket_request(hbbs_port, 8, punch(viewer_token), denied=True)
                 must_not_forward(receiver)
 
-                set_viewer_rule(db_path, viewer_id, "allow")
+                set_viewer_rule(viewer_id, "allow")
                 websocket_request(hbbs_port, 8, punch(viewer_token))
                 require_permissions(recv_registered_target(receiver, 9), 8, PERMISSIONS)
 
                 websocket_request(hbbs_port, 18, relay(viewer_token))
                 require_permissions(recv_registered_target(receiver, 18), 9, PERMISSIONS)
 
-                set_viewer_rule(db_path, viewer_id, "deny")
+                set_viewer_rule(viewer_id, "deny")
                 websocket_request(hbbs_port, 8, punch(viewer_token), denied=True)
                 must_not_forward(receiver)
                 websocket_request(hbbs_port, 18, relay(viewer_token), denied=True)
@@ -366,11 +352,9 @@ def main():
                 websocket_request(hbbs_port, 8, punch(admin_token))
                 require_permissions(recv_registered_target(receiver, 9), 8, PERMISSIONS)
 
-                with sqlite3.connect(db_path, timeout=15) as db:
-                    db.execute(
-                        "UPDATE device_deployments SET status = 'revoked' WHERE device_id = ?",
-                        (DEVICE,),
-                    )
+                api_fixture_sql(
+                    "UPDATE device_deployments SET status = 'revoked' WHERE device_id = ?", DEVICE,
+                )
                 if register_device(hbbs_port, DEVICE, uuid_bytes, public_key_bytes) != 3:
                     raise AssertionError("Revoked deployment remained registered")
                 websocket_request(hbbs_port, 8, punch(admin_token), denied=True)

@@ -49,7 +49,11 @@ jobs:
           scratch="$(sudo mktemp -d /run/rd-peer-registry.XXXXXX)"
           sock="$scratch/socket"
           cleanup() {
-            if [[ -n "${cid:-}" ]]; then docker rm -fv "$cid" >/dev/null; fi
+            if [[ -n "${cid:-}" ]]; then
+              docker stop -t 5 "$cid" >/dev/null || true
+              docker rm -fv "$cid" >/dev/null
+            fi
+            sudo rm -f -- "$sock/.s.PGSQL.55433" "$sock/.s.PGSQL.55433.lock"
             sudo rmdir -- "$sock" "$scratch"
           }
           trap cleanup EXIT

@@ -1,5 +1,5 @@
 use flexi_logger::{writers::LogWriter, DeferredNow, FormatFunction};
-use log::Record;
+use hbb_common::log::{self, Record};
 use std::{
     io::{self, Write},
     sync::{

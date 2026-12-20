@@ -5,6 +5,7 @@ Description=Rustdesk Signal Server
 [Service]
 Type=simple
 LimitNOFILE=1000000
+EnvironmentFile=-/etc/rustdesk-server/hbbs.env
 ExecStart=/usr/bin/hbbs
 WorkingDirectory=/var/lib/rustdesk-server/
 User=

@@ -41,11 +41,11 @@ jobs:
       - name: Install native libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsodium-dev libssl-dev libsqlite3-dev xz-utils
+          sudo apt-get install -y pkg-config libsodium-dev libssl-dev xz-utils
       - name: Fetch the maintained companion API
         run: |
           set -euo pipefail
-          api_commit=11dab0ac8580eb218daaa59cbc9a576562bcfd28
+          api_commit=17430a70d1c4caaae4d289dc449896936f67136b
           git init -q /tmp/rustdesk-api
           git -C /tmp/rustdesk-api fetch --depth 1 \
             https://github.com/HSOS6Miyabi/rustdesk-api.git "$api_commit"
@@ -69,14 +69,19 @@ jobs:
           mkdir -p docker-bin
           CGO_ENABLED=1 go build -trimpath -o docker-bin/apimain ./cmd/apimain.go
           test -s docker-bin/apimain
-      - name: Build API Docker image locally
-        working-directory: /tmp/rustdesk-api
+      - name: Verify the published immutable companion API image
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker build --pull=false -f Dockerfile.release \
-            -t ghcr.io/hsos6miyabi/rustdesk-api:dev-preflight .
-          docker run --rm --entrypoint /bin/sh \
-            ghcr.io/hsos6miyabi/rustdesk-api:dev-preflight \
+          api_pin=v3.0.0-api.159@sha256:83a64aaf13ff97c744feeb3def0d0d19da0ecee046c63de4994e9b926fda63de
+          test "$(sed -n 's/^ARG API_IMAGE_TAG=//p' docker/Dockerfile)" = "$api_pin"
+          api_image="ghcr.io/hsos6miyabi/rustdesk-api:$api_pin"
+          docker pull "$api_image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$api_image")" = "linux/$EXPECTED_ARCH"
+          test "$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$api_image" | grep -Fxc 'ghcr.io/hsos6miyabi/rustdesk-api@sha256:83a64aaf13ff97c744feeb3def0d0d19da0ecee046c63de4994e9b926fda63de')" -eq 1
+          docker run --rm --network none --entrypoint /bin/sh "$api_image" \
             -c 'test -x /app/apimain && test -s /app/resources/admin/index.html'
       - name: Compile RustDesk server executables
         run: |
@@ -105,7 +110,6 @@ jobs:
         run: |
           set -euo pipefail
           docker build --pull=false \
-            --build-arg API_IMAGE_TAG=dev-preflight \
             --build-arg S6_ARCH=${{ matrix.s6arch }} \
             -t rustdesk-combined:dev-preflight docker
           docker image inspect rustdesk-combined:dev-preflight \

@@ -1,5 +1,7 @@
 # 关于此分支
 
+> 請將 `DB_URL` 設為已準備好的 TimescaleDB 同儕登錄網址，而非 SQLite 路徑。參閱[設定與離線遷移](docs/PEER_REGISTRY_TIMESCALE.md)。
+
 [![build](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml)
 
 - 解决当客户端登录了`Api`账号时链接超时的问题
@@ -272,7 +274,7 @@ docker run --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   -e "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ==" \
   -e "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE=" \
   -v "$PWD/db:/db" -d rustdesk/rustdesk-server-s6:latest
@@ -295,7 +297,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
       - "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ=="
       - "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE="
     volumes:
@@ -317,7 +319,7 @@ docker service create --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   --mount "type=bind,source=$PWD/db,destination=/db" \
   rustdesk/rustdesk-server-s6:latest
 ```
@@ -339,7 +341,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
     volumes:
       - ./db:/db
     restart: unless-stopped
@@ -396,7 +398,7 @@ Secret Key:  egAVd44u33ZEUIDTtksGcHeVeAwywarEdHmf99KM5ajwEsuG3NQFT9coAfiZ6nen4hf
 | 參數                    | 執行檔       | 敘述                                               |
 |-----------------------|-----------|--------------------------------------------------|
 | ALWAYS_USE_RELAY      | hbbs      | 如果設為 **"Y"**，禁止直接點對點連接                           |
-| DB_URL                | hbbs      | 資料庫的路徑                                           |
+| DB_URL | hbbs | TimescaleDB 同儕登錄資料庫的 PostgreSQL 連線網址。 |
 | DOWNGRADE_START_CHECK | hbbr      | 降級檢查之前的延遲時間（以秒為單位）                               |
 | DOWNGRADE_THRESHOLD   | hbbr      | 降級檢查的閾值（bit/ms）                                  |
 | KEY                   | hbbs/hbbr | 如果設置了，將強制使用特定金鑰，如果設為 **"_"**，則強制使用任何金鑰           |

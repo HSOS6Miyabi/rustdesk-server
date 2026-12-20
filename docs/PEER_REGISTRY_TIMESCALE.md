@@ -61,3 +61,20 @@ native/Compose registration harnesses updated to supply TimescaleDB and
 verified test TLS, Cargo.lock refreshed, and the artifact builds and full tests
 run. API-side test databases are independent and must not be implicitly changed
 by this signaling patch.
+
+
+## Packaged startup
+
+For the combined Compose image, supply `DB_URL` for hbbs and the separate
+`RUSTDESK_API_POSTGRESQL_HOST`, `RUSTDESK_API_POSTGRESQL_USER`,
+`RUSTDESK_API_POSTGRESQL_PASSWORD` (and, if needed, port/database name) for API.
+Both target databases must enable TimescaleDB. API and hbbs should keep separate
+least-privilege roles. Neither image provisions PostgreSQL or accepts SQLite as
+an online engine. For remote connections, use TLS with server identity
+verification and the necessary trusted CA in the container. A Unix socket is
+explicit opt-in: preserve the existing trusted socket ownership policy and
+mount its directory separately.
+
+For separately installed hbbs, set `DB_URL` in a root-protected environment
+file at `/etc/rustdesk-server/hbbs.env` and restart only hbbs. The relay does not
+use the database. Do not send credentials in support logs or the deployment docs.

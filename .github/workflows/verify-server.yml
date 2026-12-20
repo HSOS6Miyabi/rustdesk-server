@@ -21,10 +21,12 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Validate packaged TimescaleDB configuration with Docker Compose
+        run: python3 scripts/test_timescale_compose.py
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libsodium-dev libsqlite3-dev
+          sudo apt-get install -y pkg-config libssl-dev libsodium-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Verify Rust code

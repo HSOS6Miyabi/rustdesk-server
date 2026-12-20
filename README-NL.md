@@ -1,6 +1,8 @@
 
 # About this repository
 
+> Stel `DB_URL` in op de URL van het ingerichte TimescaleDB-register, niet op een SQLite-bestand. Zie [configuratie en offlinemigratie](docs/PEER_REGISTRY_TIMESCALE.md).
+
 [![build](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml)
 
 - Solves the issue of connection timeout when the client logs in with an `API` account
@@ -272,7 +274,7 @@ docker run --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   -e "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ==" \
   -e "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE=" \
   -v "$PWD/db:/db" -d rustdesk/rustdesk-server-s6:latest
@@ -295,7 +297,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
       - "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ=="
       - "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE="
     volumes:
@@ -317,7 +319,7 @@ docker service create --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   --mount "type=bind,source=$PWD/db,destination=/db" \
   rustdesk/rustdesk-server-s6:latest
 ```
@@ -339,7 +341,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
     volumes:
       - ./db:/db
     restart: unless-stopped
@@ -396,7 +398,7 @@ U kunt de variabelen zoals gebruikelijk opgeven of een `.env` bestand gebruiken.
 | variabele | binary | beschrijving |
 | --- | --- | --- |
 | ALWAYS_USE_RELAY | hbbs | indien ingesteld op **"Y"** wordt directe peer-verbinding niet toegestaan |
-| DB_URL | hbbs | path voor database bestand |
+| DB_URL | hbbs | PostgreSQL-verbindings-URL voor het TimescaleDB-register. |
 | DOWNGRADE_START_CHECK | hbbr | vertraging (in seconden) voor downgrade-controle |
 | DOWNGRADE_THRESHOLD | hbbr | drempel van downgrade controle (bit/ms) |
 | KEY | hbbs/hbbr | indien ingesteld forceert dit het gebruik van een specifieke toets, indien ingesteld op **"_"** forceert dit het gebruik van een willekeurige toets |

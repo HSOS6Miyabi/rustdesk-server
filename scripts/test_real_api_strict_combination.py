@@ -109,7 +109,7 @@ def set_viewer_rule(viewer_id, effect):
         "INSERT INTO access_rules "
         "(name,source_type,source_id,target_type,target_id,effect,enabled) "
         "VALUES (?,'user',?,'device',?,?,true)",
-        f"Viewer {effect}", str(viewer_id), DEVICE, effect,
+        f"Viewer {effect}", viewer_id, DEVICE, effect,
     )
 
 

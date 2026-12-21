@@ -22,6 +22,9 @@ and can be reassessed only against measured operator/consumer workloads.
    `migrations/0002_manual_relay_settings.sql` offline as the same schema owner.
    Grant the same existing runtime role SELECT/INSERT/UPDATE only on that new
    dedicated instance's table; do not expand schema ownership or unrelated grants.
+   For non-managed durable force-relay settings, also apply
+   `migrations/0003_force_relay_settings.sql` offline as that same owner,
+   and grant the existing runtime role SELECT/INSERT/UPDATE only on its table.
    Grant the hbbs runtime login schema USAGE and table SELECT/INSERT/UPDATE only;
    it needs neither schema ownership nor UPDATE of other databases.
 2. Freeze writes by stopping the old hbbs before taking the final SQLite

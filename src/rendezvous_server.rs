@@ -429,6 +429,7 @@ pub struct RendezvousServer {
     geoip_country: Arc<geoip_country::CountryDatabase>,
     default_relay_servers: String,
     manual_relay: Option<Arc<crate::manual_relay::ManualRelaySettings>>,
+    force_relay_settings: Option<Arc<crate::force_relay::ForceRelaySettings>>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
     ws_map: Arc<Mutex<HashMap<SocketAddr, Weak<WsTarget>>>>,
@@ -501,6 +502,10 @@ impl RendezvousServer {
         let manual_relay = crate::manual_relay::ManualRelaySettings::load(
             &pm.db, relay_policy::managed(), &default_relay_servers,
         ).await?.map(Arc::new);
+        let force_relay_boot = get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y";
+        let force_relay_settings = crate::force_relay::ForceRelaySettings::load(
+            &pm.db, relay_policy::managed(), force_relay_boot,
+        ).await?.map(Arc::new);
         let initial_manual = match &manual_relay {
             Some(settings) => settings.saved().await,
             None => None,
@@ -515,6 +520,7 @@ impl RendezvousServer {
             geoip_country: Arc::new(geoip_country),
             default_relay_servers: default_relay_servers.clone(),
             manual_relay,
+            force_relay_settings,
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
@@ -556,7 +562,9 @@ impl RendezvousServer {
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         let test_addr = get_arg("TEST_HBBS");
-        if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
+        if let Some(settings) = &rs.force_relay_settings {
+            ALWAYS_USE_RELAY.store(settings.initial().await, Ordering::SeqCst);
+        } else if force_relay_boot {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
         }
         log::info!(
@@ -1896,7 +1904,20 @@ impl RendezvousServer {
             }
             Some("always-use-relay" | "aur") => {
                 if let Some(rs) = fds.next() {
-                    if rs.to_uppercase() == "Y" {
+                    if let Some(settings) = &self.force_relay_settings {
+                        let requested = match rs.to_uppercase().as_str() {
+                            "Y" => Some(true),
+                            "N" => Some(false),
+                            _ => None,
+                        };
+                        if let Some(requested) = requested {
+                            if let Err(error) = settings.save_and_apply(&self.pm.db, requested, &ALWAYS_USE_RELAY).await {
+                                res = error.message().to_owned();
+                            }
+                        } else {
+                            res = "Expected Y or N; not changed\n".to_owned();
+                        }
+                    } else if rs.to_uppercase() == "Y" {
                         ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
                     } else {
                         ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);

@@ -174,6 +174,30 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn load_force_relay_settings(&self, boot_floor: bool) -> ResultType<Option<bool>> {
+        sqlx::query_scalar::<_, bool>(
+            "WITH stale AS (UPDATE rustdesk_registry.force_relay_settings SET current_for_boot=FALSE WHERE singleton AND current_for_boot AND boot_floor <> $1)
+             SELECT enabled FROM rustdesk_registry.force_relay_settings WHERE singleton AND current_for_boot AND boot_floor=$1",
+        )
+        .bind(boot_floor)
+        .fetch_optional(&self.pool).await
+        .map_err(|_| hbb_common::anyhow::anyhow!("force relay configuration is unreadable"))
+    }
+
+    pub(crate) async fn save_force_relay_settings(&self, boot_floor: bool, enabled: bool) -> ResultType<()> {
+        sqlx::query(
+            "INSERT INTO rustdesk_registry.force_relay_settings(singleton,boot_floor,enabled,current_for_boot)
+             VALUES(TRUE,$1,$2,TRUE) ON CONFLICT(singleton) DO UPDATE SET
+             boot_floor=EXCLUDED.boot_floor,enabled=EXCLUDED.enabled,current_for_boot=TRUE
+             WHERE NOT rustdesk_registry.force_relay_settings.current_for_boot OR rustdesk_registry.force_relay_settings.boot_floor IS DISTINCT FROM EXCLUDED.boot_floor
+             OR rustdesk_registry.force_relay_settings.enabled IS DISTINCT FROM EXCLUDED.enabled",
+        )
+        .bind(boot_floor).bind(enabled)
+        .execute(&self.pool).await
+        .map_err(|_| hbb_common::anyhow::anyhow!("force relay configuration was not confirmed saved"))?;
+        Ok(())
+    }
+
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
         Ok(sqlx::query_as::<_, Peer>(
             "SELECT guid, id, uuid, pk, user_id AS \"user\", status, info FROM rustdesk_registry.peer WHERE id = $1",
@@ -294,6 +318,52 @@ mod tests {
         let guid = db.insert_peer("socket-fixture", b"", b"", "{}").await.unwrap();
         let peer = db.get_peer("socket-fixture").await.unwrap().unwrap();
         assert_eq!(peer.guid, guid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires the disposable Unix-only TimescaleDB registry fixture"]
+    async fn force_relay_configuration_native_restart_and_failure() {
+        use crate::force_relay::{ForceRelaySettings, UpdateError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = std::env::var("DB_UNIX_SOCKET_DIR").unwrap();
+        assert!(path.starts_with("/run/rd-peer-registry."));
+        let url = "postgres://rustdesk:test-only-password@localhost:55433/rustdesk_gate_unix";
+        let db = super::Database::new(url).await.unwrap();
+        let observer = super::Database::new(url).await.unwrap();
+        let current = AtomicBool::new(false);
+        let cfg = ForceRelaySettings::load(&db, false, false).await.unwrap().unwrap();
+        assert!(!cfg.initial().await);
+        cfg.save_and_apply(&db, true, &current).await.unwrap();
+        assert!(current.load(Ordering::SeqCst));
+        assert!(ForceRelaySettings::load(&observer, false, false).await.unwrap().unwrap().initial().await);
+        let xmin = sqlx::query_scalar::<_, String>("SELECT xmin::text FROM rustdesk_registry.force_relay_settings WHERE singleton")
+            .fetch_one(&observer.pool).await.unwrap();
+        db.pool.close().await;
+        cfg.save_and_apply(&db, true, &current).await.unwrap();
+        assert!(ForceRelaySettings::load(&db, true, true).await.unwrap().is_none());
+        assert_eq!(xmin, sqlx::query_scalar::<_, String>("SELECT xmin::text FROM rustdesk_registry.force_relay_settings WHERE singleton")
+            .fetch_one(&observer.pool).await.unwrap());
+        assert_eq!(cfg.save_and_apply(&db, false, &current).await, Err(UpdateError::SaveUnconfirmed));
+        assert!(current.load(Ordering::SeqCst));
+        observer.save_force_relay_settings(false, false).await.unwrap();
+        cfg.save_and_apply(&observer, true, &current).await.unwrap();
+        assert!(ForceRelaySettings::load(&observer, false, false).await.unwrap().unwrap().initial().await);
+        let (a, b) = tokio::join!(cfg.save_and_apply(&observer, false, &current), cfg.save_and_apply(&observer, true, &current));
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(ForceRelaySettings::load(&observer, false, false).await.unwrap().unwrap().initial().await, current.load(Ordering::SeqCst));
+        cfg.save_and_apply(&observer, false, &current).await.unwrap();
+        assert!(!ForceRelaySettings::load(&observer, false, false).await.unwrap().unwrap().initial().await);
+        let floor = ForceRelaySettings::load(&observer, false, true).await.unwrap().unwrap();
+        current.store(floor.initial().await, Ordering::SeqCst);
+        assert!(current.load(Ordering::SeqCst));
+        assert_eq!(floor.save_and_apply(&db, false, &current).await, Err(UpdateError::StartupFloor));
+        assert!(current.load(Ordering::SeqCst));
+        floor.save_and_apply(&observer, true, &current).await.unwrap();
+        assert!(ForceRelaySettings::load(&observer, false, true).await.unwrap().unwrap().initial().await);
+        assert!(!ForceRelaySettings::load(&observer, false, false).await.unwrap().unwrap().initial().await);
+        assert!(ForceRelaySettings::load(&observer, false, true).await.unwrap().unwrap().initial().await);
+        println!("synthetic configuration floor, restart, managed/no-SQL, serialized updates and uncertain-save reconfirmation passed");
     }
 
     #[cfg(unix)]

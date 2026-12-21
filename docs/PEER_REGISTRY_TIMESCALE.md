@@ -92,6 +92,10 @@ administrator boundary, not a new endpoint. The same saved list is idempotent
 (no extra database call); validation failure or unconfirmed database save is
 reported without publishing a new runtime list in this process. If a database
 commit response is lost, the durable value is uncertain; do not assume rollback.
+The last confirmed saved value is no longer trusted for duplicate suppression;
+any next explicit normal administrator save must re-confirm the requested value,
+even if it equals that earlier value. Successful confirmation restores the
+no-query duplicate path. A cancelled write is treated as uncertain as well.
 A confirmed save followed by failure to enqueue is reported separately as
 saved but application unconfirmed. The now-durable list may take effect on the
 next normal startup; enqueue success is not a claim of synchronous application.

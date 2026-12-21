@@ -1,6 +1,7 @@
 // https://tools.ietf.org/rfc/rfc5128.txt
 // https://blog.csdn.net/bytxl/article/details/44344855
 
+mod diag_log;
 use flexi_logger::*;
 use hbb_common::{config::RENDEZVOUS_PORT, ResultType};
 use hbbs::{common::*, *};
@@ -9,9 +10,7 @@ const RMEM: usize = 0;
 
 fn main() -> ResultType<()> {
     let _logger = Logger::try_with_env_or_str("info")?
-        .log_to_stdout()
-        .format(opt_format)
-        .write_mode(WriteMode::Async)
+        .log_to_writer(Box::new(diag_log::bounded_stdout(opt_format)?))
         .start()?;
     let args = format!(
         "-c --config=[FILE] +takes_value 'Sets a custom config file'

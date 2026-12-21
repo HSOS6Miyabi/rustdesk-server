@@ -378,6 +378,17 @@ mod tests {
             Err(ManualRelayUpdateError::SaveUnconfirmed)
         );
         assert_eq!(manual.saved().await, Some(initial.clone()));
+        // A failed/uncertain save must invalidate the skip cache. Even the
+        // formerly confirmed list must attempt a save and fail on this closed pool.
+        assert_eq!(
+            manual.save_and_publish(
+                &db,
+                std::future::ready(Ok(initial.clone())),
+                |_| panic!("unconfirmed old list was published"),
+            ).await,
+            Err(ManualRelayUpdateError::SaveUnconfirmed)
+        );
+        assert_eq!(applied.len(), 2);
         assert!(ManualRelaySettings::load(&db, true, "fixture-boot-b")
             .await
             .unwrap()
@@ -430,6 +441,25 @@ mod tests {
         let next_start = super::Database::new(url).await.unwrap();
         assert_eq!(ManualRelaySettings::load(&next_start, false, "fixture-boot-a").await.unwrap().unwrap().saved().await, Some(committed));
         println!("synthetic committed value with failed application is distinctly reported and restored at next startup");
+        // Model the database side of a lost commit response using the real
+        // independently confirmed fixture write above: the original adapter still
+        // remembers the earlier list, but its durable cache is now untrusted.
+        // An explicit same-as-last-confirmed retry must re-confirm that list.
+        manual.save_and_publish(&next_start, std::future::ready(Ok(initial.clone())), |list| {
+            applied.push(list);
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(applied.last(), Some(&initial));
+        let reconfirmed = ManualRelaySettings::load(&reopened, false, "fixture-boot-a").await.unwrap().unwrap();
+        assert_eq!(reconfirmed.saved().await, Some(initial.clone()));
+        // The successful re-confirmation restores the duplicate no-query path.
+        next_start.pool.close().await;
+        manual.save_and_publish(&next_start, std::future::ready(Ok(initial.clone())), |list| {
+            applied.push(list);
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(applied.len(), 4);
+        println!("synthetic unknown-save cache re-confirmed the prior list against real durable state; subsequent duplicate succeeds on closed pool");
         let changed = ManualRelaySettings::load(&reopened, false, "fixture-boot-b")
             .await
             .unwrap()

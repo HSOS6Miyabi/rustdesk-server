@@ -23,9 +23,14 @@ impl ManualRelayUpdateError {
     }
 }
 
+struct SavedManualRelay {
+    last_confirmed: Option<Vec<String>>,
+    trusted: bool,
+}
+
 pub(crate) struct ManualRelaySettings {
     fingerprint: [u8; 32],
-    saved: Mutex<Option<Vec<String>>>,
+    saved: Mutex<SavedManualRelay>,
 }
 
 impl ManualRelaySettings {
@@ -42,16 +47,20 @@ impl ManualRelaySettings {
         let saved = db.load_manual_relay_settings(&fingerprint).await?;
         Ok(Some(Self {
             fingerprint,
-            saved: Mutex::new(saved),
+            saved: Mutex::new(SavedManualRelay {
+                last_confirmed: saved,
+                trusted: true,
+            }),
         }))
     }
 
+    /// Last confirmed list, not a durability assertion after an uncertain save.
     pub(crate) async fn saved(&self) -> Option<Vec<String>> {
-        self.saved.lock().await.clone()
+        self.saved.lock().await.last_confirmed.clone()
     }
 
     /// Serialize the existing manual administrator operations through durable commit
-    /// and the caller's enqueue. No database query occurs for an identical saved list.
+    /// and the caller's enqueue. Skip the DB only for an identical trusted list.
     pub(crate) async fn save_and_publish<P, F>(
         &self,
         db: &Database,
@@ -66,11 +75,15 @@ impl ManualRelaySettings {
         let servers = prepare
             .await
             .map_err(|_| ManualRelayUpdateError::ValidationFailed)?;
-        if saved.as_ref() != Some(&servers) {
+        if !saved.trusted || saved.last_confirmed.as_ref() != Some(&servers) {
+            // Invalidate before awaiting: a lost reply or a cancelled write may
+            // already have committed. Only a confirmed save can restore trust.
+            saved.trusted = false;
             db.save_manual_relay_settings(&self.fingerprint, &servers)
                 .await
                 .map_err(|_| ManualRelayUpdateError::SaveUnconfirmed)?;
-            *saved = Some(servers.clone());
+            saved.last_confirmed = Some(servers.clone());
+            saved.trusted = true;
         }
         publish(servers).map_err(|_| ManualRelayUpdateError::SavedApplicationUnconfirmed)
     }

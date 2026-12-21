@@ -1,0 +1,25 @@
+name: Review native SQLite peer migration
+
+on:
+  push:
+    branches: ['review/peer-registry-native-migration']
+    paths:
+      - 'scripts/test_peer_sqlite_native_migration.py'
+      - '.github/workflows/review-peer-registry-native-migration.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-migration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Validate synthetic old schema
+        run: python3 -B scripts/test_peer_sqlite_native_migration.py --source-only
+      - name: Import and verify on isolated native TimescaleDB
+        run: python3 -B scripts/test_peer_sqlite_native_migration.py --native

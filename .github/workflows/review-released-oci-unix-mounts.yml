@@ -1,0 +1,24 @@
+name: Review published RustDesk OCI Unix mount contract
+on:
+  push:
+    branches: ['review/released-oci-unix-mounts']
+    paths:
+      - '.github/workflows/review-released-oci-unix-mounts.yml'
+      - 'scripts/test_released_oci_unix_mounts.sh'
+permissions:
+  contents: read
+jobs:
+  mounted-oci:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Verify two official fixed images with an isolated native Unix socket
+        run: bash scripts/test_released_oci_unix_mounts.sh

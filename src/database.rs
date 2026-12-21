@@ -134,6 +134,46 @@ impl Database {
         Ok(Database { pool })
     }
 
+    /// Compare the exact boot configuration fingerprint. A changed explicit
+    /// startup configuration invalidates a stale override once, so it cannot
+    /// unexpectedly reappear if the operator later returns to that configuration.
+    pub(crate) async fn load_manual_relay_settings(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> ResultType<Option<Vec<String>>> {
+        Ok(sqlx::query_scalar::<_, Vec<String>>(
+            "WITH stale AS (UPDATE rustdesk_registry.manual_relay_settings SET current_for_boot=FALSE \
+             WHERE singleton AND current_for_boot AND boot_fingerprint <> $1) \
+             SELECT servers FROM rustdesk_registry.manual_relay_settings \
+             WHERE singleton AND current_for_boot AND boot_fingerprint = $1",
+        )
+        .bind(fingerprint.as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration is unreadable"))?)
+    }
+
+    pub(crate) async fn save_manual_relay_settings(
+        &self,
+        fingerprint: &[u8; 32],
+        servers: &[String],
+    ) -> ResultType<()> {
+        sqlx::query(
+            "INSERT INTO rustdesk_registry.manual_relay_settings(singleton,boot_fingerprint,servers,current_for_boot) \
+             VALUES(TRUE,$1,$2,TRUE) ON CONFLICT(singleton) DO UPDATE SET \
+             boot_fingerprint=EXCLUDED.boot_fingerprint,servers=EXCLUDED.servers,current_for_boot=TRUE \
+             WHERE NOT rustdesk_registry.manual_relay_settings.current_for_boot OR \
+             rustdesk_registry.manual_relay_settings.boot_fingerprint IS DISTINCT FROM EXCLUDED.boot_fingerprint OR \
+             rustdesk_registry.manual_relay_settings.servers IS DISTINCT FROM EXCLUDED.servers",
+        )
+        .bind(fingerprint.as_slice())
+        .bind(servers)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration was not confirmed saved"))?;
+        Ok(())
+    }
+
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
         Ok(sqlx::query_as::<_, Peer>(
             "SELECT guid, id, uuid, pk, user_id AS \"user\", status, info FROM rustdesk_registry.peer WHERE id = $1",
@@ -254,6 +294,155 @@ mod tests {
         let guid = db.insert_peer("socket-fixture", b"", b"", "{}").await.unwrap();
         let peer = db.get_peer("socket-fixture").await.unwrap().unwrap();
         assert_eq!(peer.guid, guid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires the disposable Unix-only TimescaleDB registry fixture"]
+    async fn manual_relay_configuration_native_restart_and_failure() {
+        use crate::manual_relay::{ManualRelaySettings, ManualRelayUpdateError};
+        let path = std::env::var("DB_UNIX_SOCKET_DIR").unwrap();
+        assert!(path.starts_with("/run/rd-peer-registry."));
+        let url = "postgres://rustdesk:test-only-password@localhost:55433/rustdesk_gate_unix";
+        let db = super::Database::new(url).await.unwrap();
+        let observer = super::Database::new(url).await.unwrap();
+        let on_socket: bool = sqlx::query_scalar("SELECT inet_client_addr() IS NULL")
+            .fetch_one(&observer.pool)
+            .await
+            .unwrap();
+        assert!(on_socket);
+        let manual = ManualRelaySettings::load(&db, false, "fixture-boot-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manual.saved().await.is_none());
+        // These are inert values already accepted by the synthetic state adapter;
+        // no DNS resolution, relay sockets, client operations or real addresses.
+        let initial = vec!["synthetic-list-a".to_owned(), "synthetic-list-b".to_owned()];
+        let mut applied = Vec::new();
+        let wal0: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+            .fetch_one(&observer.pool)
+            .await
+            .unwrap();
+        manual
+            .save_and_publish(&db, std::future::ready(Ok(initial.clone())), |list| {
+                applied.push(list);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied.last(), Some(&initial));
+        let row_xmin: String = sqlx::query_scalar(
+            "SELECT xmin::text FROM rustdesk_registry.manual_relay_settings WHERE singleton",
+        )
+        .fetch_one(&observer.pool)
+        .await
+        .unwrap();
+        let wal1: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+            .fetch_one(&observer.pool)
+            .await
+            .unwrap();
+        let saved_written: i64 =
+            sqlx::query_scalar("SELECT pg_wal_lsn_diff($1::pg_lsn,$2::pg_lsn)::bigint")
+                .bind(&wal1)
+                .bind(&wal0)
+                .fetch_one(&observer.pool)
+                .await
+                .unwrap();
+        assert!(saved_written > 0);
+        // A closed real DB pool proves repeated accepted selection never queries
+        // or writes; a different requested list must fail before publish.
+        db.pool.close().await;
+        manual
+            .save_and_publish(&db, std::future::ready(Ok(initial.clone())), |list| {
+                applied.push(list);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(
+            manual.save_and_publish(
+                &db,
+                std::future::ready(Err(hbb_common::anyhow::anyhow!("synthetic validation failure"))),
+                |_| { panic!("invalid configuration was published") }
+            ).await,
+            Err(ManualRelayUpdateError::ValidationFailed)
+        );
+        assert_eq!(
+            manual.save_and_publish(
+                &db,
+                std::future::ready(Ok(vec!["synthetic-different".into()])),
+                |_| { panic!("failed configuration was published") }
+            ).await,
+            Err(ManualRelayUpdateError::SaveUnconfirmed)
+        );
+        assert_eq!(manual.saved().await, Some(initial.clone()));
+        assert!(ManualRelaySettings::load(&db, true, "fixture-boot-b")
+            .await
+            .unwrap()
+            .is_none());
+        let after_xmin: String = sqlx::query_scalar(
+            "SELECT xmin::text FROM rustdesk_registry.manual_relay_settings WHERE singleton",
+        )
+        .fetch_one(&observer.pool)
+        .await
+        .unwrap();
+        assert_eq!(row_xmin, after_xmin);
+        let wal2: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+            .fetch_one(&observer.pool)
+            .await
+            .unwrap();
+        let duplicate_wal: i64 =
+            sqlx::query_scalar("SELECT pg_wal_lsn_diff($1::pg_lsn,$2::pg_lsn)::bigint")
+                .bind(&wal2)
+                .bind(&wal1)
+                .fetch_one(&observer.pool)
+                .await
+                .unwrap();
+        println!("synthetic manual configuration first-write WAL bytes={saved_written}; duplicate/failure/managed cluster WAL bytes={duplicate_wal}; duplicate and managed prove no DB call on closed pool");
+        let reopened = super::Database::new(url).await.unwrap();
+        let same = ManualRelaySettings::load(&reopened, false, "fixture-boot-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.saved().await, Some(initial.clone()));
+        let same_xmin: String = sqlx::query_scalar(
+            "SELECT xmin::text FROM rustdesk_registry.manual_relay_settings WHERE singleton",
+        )
+        .fetch_one(&observer.pool)
+        .await
+        .unwrap();
+        assert_eq!(row_xmin, same_xmin);
+        // A confirmed database commit followed by a closed application queue does
+        // not update the running selection, but is durable for the next startup.
+        let committed = vec!["synthetic-committed-list".to_owned()];
+        let error = same.save_and_publish(
+            &reopened,
+            std::future::ready(Ok(committed.clone())),
+            |_| Err(hbb_common::anyhow::anyhow!("synthetic queue closed")),
+        ).await.unwrap_err();
+        assert_eq!(error, ManualRelayUpdateError::SavedApplicationUnconfirmed);
+        assert_eq!(error.message(), "Manual relay configuration saved; application was not confirmed\n");
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.last(), Some(&initial));
+        assert_eq!(same.saved().await, Some(committed.clone()));
+        let next_start = super::Database::new(url).await.unwrap();
+        assert_eq!(ManualRelaySettings::load(&next_start, false, "fixture-boot-a").await.unwrap().unwrap().saved().await, Some(committed));
+        println!("synthetic committed value with failed application is distinctly reported and restored at next startup");
+        let changed = ManualRelaySettings::load(&reopened, false, "fixture-boot-b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changed.saved().await.is_none());
+        let reverted = ManualRelaySettings::load(&reopened, false, "fixture-boot-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reverted.saved().await.is_none(),
+            "a retired override must not reappear"
+        );
     }
 
     #[tokio::test]

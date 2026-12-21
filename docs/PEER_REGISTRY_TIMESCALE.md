@@ -18,6 +18,10 @@ and can be reassessed only against measured operator/consumer workloads.
 1. Provision a dedicated hbbs database with TimescaleDB, distinct from the API
    database. As the dedicated database owner, install the extension and run
    `psql -X -w -v ON_ERROR_STOP=1 -f migrations/0001_peer_registry.sql` against it.
+   For versions with durable manual relay configuration, also apply
+   `migrations/0002_manual_relay_settings.sql` offline as the same schema owner.
+   Grant the same existing runtime role SELECT/INSERT/UPDATE only on that new
+   dedicated instance's table; do not expand schema ownership or unrelated grants.
    Grant the hbbs runtime login schema USAGE and table SELECT/INSERT/UPDATE only;
    it needs neither schema ownership nor UPDATE of other databases.
 2. Freeze writes by stopping the old hbbs before taking the final SQLite
@@ -78,3 +82,24 @@ mount its directory separately.
 For separately installed hbbs, set `DB_URL` in a root-protected environment
 file at `/etc/rustdesk-server/hbbs.env` and restart only hbbs. The relay does not
 use the database. Do not send credentials in support logs or the deployment docs.
+
+## Durable manual relay configuration
+
+For a dedicated single-writer hbbs registry in non-managed mode, an existing
+administrator's accepted manual relay list is saved to ordinary PostgreSQL before
+it is published to the signal loop. It uses the existing list validation and
+administrator boundary, not a new endpoint. The same saved list is idempotent
+(no extra database call); validation failure or unconfirmed database save is
+reported without publishing a new runtime list in this process. If a database
+commit response is lost, the durable value is uncertain; do not assume rollback.
+A confirmed save followed by failure to enqueue is reported separately as
+saved but application unconfirmed. The now-durable list may take effect on the
+next normal startup; enqueue success is not a claim of synchronous application.
+At startup the override is considered only for the same
+fingerprint of the explicit startup relay configuration. A changed startup
+configuration wins and retires the old override; returning to the prior
+configuration does not unexpectedly resurrect it. If a saved list no longer
+passes the existing validation on restart, the explicit startup configuration
+is used instead. Managed relay feed, health, configured fallback, access and
+login policy are unchanged; managed mode never reads or writes this table.
+The normal startup migration above is required for non-managed mode.

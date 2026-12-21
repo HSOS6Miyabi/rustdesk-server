@@ -2,6 +2,7 @@ mod rendezvous_server;
 pub use rendezvous_server::*;
 pub mod common;
 mod database;
+mod manual_relay;
 mod peer;
 mod version;
 pub mod jwt;

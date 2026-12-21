@@ -3,6 +3,8 @@ pub use rendezvous_server::*;
 pub mod common;
 mod database;
 mod manual_relay;
+mod force_relay;
+mod force_relay_state;
 mod peer;
 mod version;
 pub mod jwt;

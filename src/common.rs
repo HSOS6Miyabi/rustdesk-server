@@ -738,3 +738,26 @@ mod tests {
         std::env::set_current_dir(directory.path().parent().unwrap()).unwrap();
     }
 }
+
+#[cfg(test)]
+pub(crate) fn assert_configured_key_is_not_logged<T>(resolve: impl FnOnce(&str) -> T) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MARKER: &str = "synthetic-signal-startup-credential-marker";
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool { true }
+        fn log(&self, record: &log::Record<'_>) {
+            if record.args().to_string().contains(MARKER) {
+                SEEN.store(true, Ordering::Relaxed);
+            }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: Capture = Capture;
+    log::set_logger(&CAPTURE).expect("this test binary owns its process-local test logger");
+    log::set_max_level(log::LevelFilter::Trace);
+    let result = resolve(MARKER);
+    assert!(!SEEN.load(Ordering::Relaxed), "startup emitted synthetic credential material");
+    result
+}

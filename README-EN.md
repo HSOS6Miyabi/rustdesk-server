@@ -1,6 +1,8 @@
 
 # About this repository
 
+> Set `DB_URL` to the URL of the provisioned TimescaleDB peer registry, not an SQLite path. Use a private environment file. See [registry setup and offline migration](docs/PEER_REGISTRY_TIMESCALE.md).
+
 [![build](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/lejianwen/rustdesk-server/actions/workflows/build.yaml)
 
 - Solves the issue of connection timeout when the client logs in with an `API` account
@@ -280,7 +282,7 @@ docker run --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   -e "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ==" \
   -e "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE=" \
   -v "$PWD/db:/db" -d rustdesk/rustdesk-server-s6:latest
@@ -303,7 +305,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
       - "KEY_PRIV=FR2j78IxfwJNR+HjLluQ2Nh7eEryEeIZCwiQDPVe+PaITKyShphHAsPLn7So0OqRs92nGvSRdFJnE2MSyrKTIQ=="
       - "KEY_PUB=iEyskoaYRwLDy5+0qNDqkbPdpxr0kXRSZxNjEsqykyE="
     volumes:
@@ -325,7 +327,7 @@ docker service create --name rustdesk-server \
   --net=host \
   -e "RELAY=rustdeskrelay.example.com" \
   -e "ENCRYPTED_ONLY=1" \
-  -e "DB_URL=/db/db_v2.sqlite3" \
+  -e DB_URL \
   --mount "type=bind,source=$PWD/db,destination=/db" \
   rustdesk/rustdesk-server-s6:latest
 ```
@@ -347,7 +349,7 @@ services:
     environment:
       - "RELAY=rustdesk.example.com:21117"
       - "ENCRYPTED_ONLY=1"
-      - "DB_URL=/db/db_v2.sqlite3"
+      - "DB_URL=${DB_URL:?TimescaleDB is required}"
     volumes:
       - ./db:/db
     restart: unless-stopped
@@ -406,7 +408,7 @@ You can specify the variables as usual or use an `.env` file.
 | variable | binary | description |
 | --- | --- | --- |
 | ALWAYS_USE_RELAY | hbbs | if set to **"Y"** disallows direct peer connection |
-| DB_URL | hbbs | path for database file |
+| DB_URL | hbbs | PostgreSQL connection URL for the TimescaleDB peer registry. |
 | DOWNGRADE_START_CHECK | hbbr | delay (in seconds) before downgrade check |
 | DOWNGRADE_THRESHOLD | hbbr | threshold of downgrade check (bit/ms) |
 | KEY | hbbs/hbbr | if set force the use of a specific key, if set to **"_"** force the use of any key |

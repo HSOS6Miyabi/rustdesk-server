@@ -1,6 +1,6 @@
 # RustDesk 自托管服务端
 
-> **正式发行：** [Server v1.1.17-api.22](https://github.com/HSOS6Miyabi/rustdesk-server/releases/tag/v1.1.17-api.22) 和 [API v3.0.0-api.103](https://github.com/HSOS6Miyabi/rustdesk-api/releases/tag/v3.0.0-api.103)。组合 Docker 镜像：`ghcr.io/hsos6miyabi/rustdesk-server:v1.1.17-api.22`，内含 API v3.0.0-api.103。详细资料见[版本与维护说明](docs/HANDOFF_SNAPSHOT_2026-11-09.md)、[实施台账](docs/IMPLEMENTATION_LEDGER.md)和[22 项检查记录](https://github.com/HSOS6Miyabi/rustdesk-api/blob/master/docs/TASK_VERIFICATION_RECORD.md)。
+> **正式发行：** [Server v1.1.17-api.26](https://github.com/HSOS6Miyabi/rustdesk-server/releases/tag/v1.1.17-api.26) 和 [API v3.0.0-api.103](https://github.com/HSOS6Miyabi/rustdesk-api/releases/tag/v3.0.0-api.103)。组合 Docker 镜像：`ghcr.io/hsos6miyabi/rustdesk-server:v1.1.17-api.26`，内含 API v3.0.0-api.103。详细资料见[版本与维护说明](docs/HANDOFF_SNAPSHOT_2026-11-09.md)、[实施台账](docs/IMPLEMENTATION_LEDGER.md)和[22 项检查记录](https://github.com/HSOS6Miyabi/rustdesk-api/blob/master/docs/TASK_VERIFICATION_RECORD.md)。
 
 本仓库在 [RustDesk Server](https://github.com/rustdesk/rustdesk-server) 与 [lejianwen/rustdesk-server](https://github.com/lejianwen/rustdesk-server) 的基础上持续维护，提供与 [本项目 RustDesk API](https://github.com/HSOS6Miyabi/rustdesk-api) 配合使用的服务器程序。
 
@@ -29,8 +29,8 @@
 可以从任一镜像仓库拉取相同版本的服务端组合镜像：
 
 ```bash
-docker pull ghcr.io/hsos6miyabi/rustdesk-server:v1.1.17-api.22
-docker pull kenvix/rustdesk-server:v1.1.17-api.22
+docker pull ghcr.io/hsos6miyabi/rustdesk-server:v1.1.17-api.26
+docker pull kenvix/rustdesk-server:v1.1.17-api.26
 docker pull kenvix/rustdesk-server:latest
 ```
 
@@ -38,40 +38,13 @@ docker pull kenvix/rustdesk-server:latest
 
 建议准备一个可供客户端访问的域名，例如 `desk.example.com`，并给 API 配置单独的 HTTPS 域名，例如 `api.example.com`。
 
-在部署目录下创建 `data/server` 和 `data/api`，然后保存以下 `compose.yaml`：
+在部署目录下创建 `data/server` 和 `data/api`，使用仓库维护的 [docker-compose.yml](docker-compose.yml)，不必复制第二份配置模板。先为 API 与 hbbs 分别准备装有 TimescaleDB 扩展的目标库与最小权限账号。hbbs 在启动前还需要 [初始化同侪表或离线导入旧记录](docs/PEER_REGISTRY_TIMESCALE.md)。
 
-```yaml
-services:
-  rustdesk:
-    image: ${RUSTDESK_SERVER_IMAGE:-ghcr.io/hsos6miyabi/rustdesk-server:latest}
-    container_name: rustdesk-server
-    ports:
-      - "21114:21114"
-      - "21115:21115"
-      - "21116:21116"
-      - "21116:21116/udp"
-      - "21117:21117"
-      - "21118:21118"
-      - "21119:21119"
-    environment:
-      RELAY: desk.example.com:21117
-      MUST_LOGIN: "N"
-      ENCRYPTED_ONLY: "0"
-      RUSTDESK_API_JWT_KEY: "请替换为长度足够的随机密钥"
-      RUSTDESK_API_RUSTDESK_ID_SERVER: desk.example.com:21116
-      RUSTDESK_API_RUSTDESK_RELAY_SERVER: desk.example.com:21117
-      RUSTDESK_API_RUSTDESK_API_SERVER: https://api.example.com
-    volumes:
-      - ./data/server:/data
-      - ./data/api:/app/data
-    restart: unless-stopped
-```
-
-将域名与 JWT 密钥改成实际配置后运行。默认使用 GHCR 镜像；使用 Docker Hub 时，可以设置镜像地址，其他配置保持不变：
+将 `DB_URL`（hbbs 的 PostgreSQL 连接 URL）、`RUSTDESK_API_POSTGRESQL_HOST`、`RUSTDESK_API_POSTGRESQL_USER`、`RUSTDESK_API_POSTGRESQL_PASSWORD`、`RUSTDESK_API_POSTGRESQL_DBNAME`、`RUSTDESK_API_JWT_KEY` 与实际客户端域名写入权限为 `0600` 的本地 `rustdesk.env`。TCP 使用可信证书及完整主机名校验；不在版本库或日志保存密钥。不能把 SQLite 路径当作 `DB_URL`。
 
 ```bash
-RUSTDESK_SERVER_IMAGE=kenvix/rustdesk-server:v1.1.17-api.22 docker compose up -d
-docker compose logs -f rustdesk
+RUSTDESK_SERVER_IMAGE=kenvix/rustdesk-server:v1.1.17-api.26 docker compose --env-file ./rustdesk.env up -d
+docker compose --env-file ./rustdesk.env logs --tail=100 rustdesk
 ```
 
 API 默认使用 `21114/tcp`。为管理界面配置 HTTPS 反向代理后，访问 `https://api.example.com/_admin/` 登录。管理员初始密码会写入 API 首次启动日志，请在首次登录后修改密码。

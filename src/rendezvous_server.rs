@@ -62,7 +62,7 @@ enum Data {
     CountryData(geoip_country::CountryDatabase),
 }
 
-// Keep HTTP authorization and SQLite off the shared listener loop. Queue a
+// Keep HTTP authorization and TimescaleDB operations off the shared listener loop. Queue a
 // bounded amount of work and preserve arrival order for each device.
 const MAX_UDP_REGISTRATIONS: usize = 32;
 type UdpRegistration = (RegisterPk, SocketAddr);
@@ -2129,9 +2129,6 @@ impl RendezvousServer {
             }
         }
 
-        if !key.is_empty() {
-            log::info!("Key: {}", key);
-        }
         Ok((key, out_sk))
     }
 
@@ -2533,4 +2530,12 @@ mod forwarded_relay_tests {
         assert_eq!(forwarded.uuid, "relay-session");
         assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_rendezvous_credential_is_preserved_without_emitting_it() {
+    crate::common::assert_configured_key_is_not_logged(|synthetic| {
+        assert!(matches!(RendezvousServer::get_server_sk(synthetic), Ok((value, None)) if value == synthetic));
+    });
 }

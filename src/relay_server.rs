@@ -798,9 +798,6 @@ fn get_server_sk(key: &str) -> ResultType<String> {
         key = pk;
     }
 
-    if !key.is_empty() {
-        log::info!("Key: {}", key);
-    }
 
     Ok(key)
 }
@@ -1012,4 +1009,12 @@ mod waiter_tests {
         expire_waiter(&mut peers, "pair", &current);
         assert!(!peers.contains_key("pair"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn configured_relay_credential_is_preserved_without_emitting_it() {
+    crate::common::assert_configured_key_is_not_logged(|synthetic| {
+        assert!(matches!(get_server_sk(synthetic), Ok(value) if value == synthetic));
+    });
 }

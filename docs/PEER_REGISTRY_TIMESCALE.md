@@ -39,7 +39,16 @@ and can be reassessed only against measured operator/consumer workloads.
    regardless of a weaker sslmode supplied in the URL. The runtime rejects
    SQLite paths and missing TimescaleDB. Keep MAX_DATABASE_CONNECTIONS=1 initially
    and only tune measured queue wait; each replica's connections must count
-   towards the DB budget.
+   towards the DB budget. For a same-host Unix socket only, set
+   `DB_UNIX_SOCKET_DIR=/run/postgresql` (or the verified local directory) and
+   `DB_UNIX_SOCKET_UID` to the PostgreSQL socket file owner UID. Use
+   `localhost` as the `DB_URL` hostname and preserve the actual port, database,
+   and runtime credentials. Bind the socket directory read-only into a
+   container. The path must be controlled by root or that PostgreSQL UID,
+   with no world-writable parents; any group-writable directory must be
+   root-group-owned and sticky. Never use an untrusted group or shared tmp
+   directory. The driver dials only this Unix socket in that mode. If it is
+   missing or mismatched, startup fails, with no TCP fallback.
 5. Before wider rollout, confirm imported existing-ID auth and key behavior,
    start/restart, cold lookup, new registration, failed writes, IPv4/IPv6 and
    mixed transport registration; verify the API policy separately. Keep the
@@ -52,3 +61,20 @@ native/Compose registration harnesses updated to supply TimescaleDB and
 verified test TLS, Cargo.lock refreshed, and the artifact builds and full tests
 run. API-side test databases are independent and must not be implicitly changed
 by this signaling patch.
+
+
+## Packaged startup
+
+For the combined Compose image, supply `DB_URL` for hbbs and the separate
+`RUSTDESK_API_POSTGRESQL_HOST`, `RUSTDESK_API_POSTGRESQL_USER`,
+`RUSTDESK_API_POSTGRESQL_PASSWORD` (and, if needed, port/database name) for API.
+Both target databases must enable TimescaleDB. API and hbbs should keep separate
+least-privilege roles. Neither image provisions PostgreSQL or accepts SQLite as
+an online engine. For remote connections, use TLS with server identity
+verification and the necessary trusted CA in the container. A Unix socket is
+explicit opt-in: preserve the existing trusted socket ownership policy and
+mount its directory separately.
+
+For separately installed hbbs, set `DB_URL` in a root-protected environment
+file at `/etc/rustdesk-server/hbbs.env` and restart only hbbs. The relay does not
+use the database. Do not send credentials in support logs or the deployment docs.

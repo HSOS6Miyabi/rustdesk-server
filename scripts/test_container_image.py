@@ -9,11 +9,11 @@ import time
 import urllib.request
 import uuid
 
-from with_peer_registry import client_container_options
+from with_peer_registry import client_container_options, provision_api_fixture
 
 
-def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True).strip()
+def docker(*args, env=None):
+    return subprocess.check_output(["docker", *args], text=True, env=env).strip()
 
 
 def exposed_port(name, container_port):
@@ -83,16 +83,18 @@ def main():
         check_split_health(image, role)
     name = "rustdesk-image-test-" + uuid.uuid4().hex[:10]
     started = False
+    api = provision_api_fixture(in_container=True)
     try:
         docker(
             "run", "--rm", "-d", "--name", name, *client_container_options(),
+            *[item for key in api for item in ("-e", key)],
             *[item for port in (21114, 21116, 21117, 21118, 21119)
               for item in ("--publish", f"127.0.0.1::{port}")],
             "-e", "MUST_LOGIN=N",
             "-e", "ENCRYPTED_ONLY=0",
             "-e", "RUSTDESK_API_JWT_KEY=local-integration-test-secret-very-long",
             "-e", "RELAY=127.0.0.1:21117",
-            image
+            image, env=dict(os.environ, **api),
         )
         started = True
         deadline = time.monotonic() + 120

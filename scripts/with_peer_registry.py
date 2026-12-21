@@ -144,10 +144,12 @@ def registry():
             else:
                 raise RuntimeError("TimescaleDB fixture did not start")
             prelude = "CREATE EXTENSION IF NOT EXISTS timescaledb;\n"
-            setup = (ROOT / "migrations" / "0001_peer_registry.sql").read_text(encoding="utf-8")
+            setup = "\n".join((ROOT / "migrations" / name).read_text(encoding="utf-8") for name in (
+                "0001_peer_registry.sql", "0002_manual_relay_settings.sql"))
             grants = (f"CREATE ROLE {PEER} LOGIN PASSWORD '{password}';\n"
                       f"GRANT USAGE ON SCHEMA rustdesk_registry TO {PEER};\n"
-                      f"GRANT SELECT,INSERT,UPDATE ON rustdesk_registry.peer TO {PEER};\n")
+                      f"GRANT SELECT,INSERT,UPDATE ON rustdesk_registry.peer TO {PEER};\n"
+                      f"GRANT SELECT,INSERT,UPDATE ON rustdesk_registry.manual_relay_settings TO {PEER};\n")
             docker("exec", "-i", name, "psql", "-X", "-w", "-U", "postgres", "-d", DATABASE,
                    "-v", "ON_ERROR_STOP=1", input=prelude + setup + grants, capture_output=True)
             port = docker("port", name, "5432/tcp", capture_output=True).stdout.strip().rsplit(":", 1)[1]

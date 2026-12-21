@@ -57,6 +57,7 @@ use std::{
 enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
     RelayServers0(String),
+    ManualRelayServers(RelayServers),
     RelayServers(Arc<RelayServers>, RelayServers),
     ManagedRelays(relay_policy::RelayPolicy),
     CountryData(geoip_country::CountryDatabase),
@@ -427,6 +428,7 @@ pub struct RendezvousServer {
     relay_policy: Arc<relay_policy::RelayPolicy>,
     geoip_country: Arc<geoip_country::CountryDatabase>,
     default_relay_servers: String,
+    manual_relay: Option<Arc<crate::manual_relay::ManualRelaySettings>>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
     ws_map: Arc<Mutex<HashMap<SocketAddr, Weak<WsTarget>>>>,
@@ -496,6 +498,13 @@ impl RendezvousServer {
             }
         };
         let default_relay_servers = get_arg("relay-servers");
+        let manual_relay = crate::manual_relay::ManualRelaySettings::load(
+            &pm.db, relay_policy::managed(), &default_relay_servers,
+        ).await?.map(Arc::new);
+        let initial_manual = match &manual_relay {
+            Some(settings) => settings.saved().await,
+            None => None,
+        };
         let mut rs = Self {
             replies: Default::default(),
             pm,
@@ -505,6 +514,7 @@ impl RendezvousServer {
             relay_policy: Arc::new(relay_policy::RelayPolicy::default()),
             geoip_country: Arc::new(geoip_country),
             default_relay_servers: default_relay_servers.clone(),
+            manual_relay,
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
@@ -521,7 +531,19 @@ impl RendezvousServer {
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
         std::env::set_var("PORT_FOR_API", port.to_string());
-        rs.parse_relay_servers(&default_relay_servers);
+        if let Some(saved) = initial_manual {
+            // Keep the existing validation path on restart; if the saved list no
+            // longer passes it, retain the ordinary explicit startup fallback.
+            let validated = get_servers(&saved.join(","), "relay-servers");
+            if validated == saved {
+                rs.relays.configure(validated);
+            } else {
+                log::warn!("Saved manual relay configuration no longer validates; using startup configuration");
+                rs.parse_relay_servers(&default_relay_servers);
+            }
+        } else {
+            rs.parse_relay_servers(&default_relay_servers);
+        }
         let mut listener = create_tcp_listener(bind_addr, port).await?;
         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
@@ -694,6 +716,7 @@ impl RendezvousServer {
                     match data {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+                        Data::ManualRelayServers(rs) => { self.relays.configure(rs); }
                         Data::RelayServers(source, rs) => self.relays.finish_check(&source, rs),
                         Data::CountryData(database) => {
                             self.geoip_country = Arc::new(database);
@@ -1744,7 +1767,23 @@ impl RendezvousServer {
             }
             Some("relay-servers" | "rs") => {
                 if let Some(rs) = fds.next() {
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    if let Some(settings) = &self.manual_relay {
+                        let raw = rs.to_owned();
+                        // The existing resolver may block. Keep it and the database
+                        // write in the existing administrator task, not the listener loop.
+                        let prepare = async move {
+                            tokio::task::spawn_blocking(move || get_servers(&raw, "relay-servers"))
+                                .await.map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration not validated"))
+                        };
+                        if settings.save_and_publish(&self.pm.db, prepare, |servers| {
+                            self.tx.send(Data::ManualRelayServers(servers))
+                                .map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration not applied"))
+                        }).await.is_err() {
+                            res = "Manual relay configuration was not confirmed applied\n".to_owned();
+                        }
+                    } else {
+                        self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    }
                 } else {
                     for ip in self.relays.active.iter() {
                         let _ = writeln!(res, "{ip}");

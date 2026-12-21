@@ -79,8 +79,11 @@ jobs:
           done
           "${pg[@]}" -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
           "${pg[@]}" < migrations/0001_peer_registry.sql
+          "${pg[@]}" < migrations/0002_manual_relay_settings.sql
           DB_UNIX_SOCKET_DIR="$sock" DB_UNIX_SOCKET_UID="$uid" \
             cargo test --locked --lib database::tests::unix_socket_only_registry_checks_owner_and_opens_native_timescale -- --ignored
+          DB_UNIX_SOCKET_DIR="$sock" DB_UNIX_SOCKET_UID="$uid" \
+            cargo test --locked --lib database::tests::manual_relay_configuration_native_restart_and_failure -- --ignored
       - name: Check managed registration with a running hbbs process
         run: python3 scripts/with_peer_registry.py python3 scripts/test_device_deployment.py target/debug/hbbs
       - name: Check live relay preferences with a running hbbs process

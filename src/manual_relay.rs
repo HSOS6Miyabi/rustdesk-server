@@ -2,6 +2,27 @@
 use crate::database::Database;
 use hbb_common::{sodiumoxide::crypto::hash::sha256, tokio::sync::Mutex, ResultType};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ManualRelayUpdateError {
+    ValidationFailed,
+    SaveUnconfirmed,
+    SavedApplicationUnconfirmed,
+}
+
+impl ManualRelayUpdateError {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::ValidationFailed => "Manual relay configuration was not validated; not applied\n",
+            Self::SaveUnconfirmed => {
+                "Manual relay configuration was not confirmed saved; not applied in this process\n"
+            }
+            Self::SavedApplicationUnconfirmed => {
+                "Manual relay configuration saved; application was not confirmed\n"
+            }
+        }
+    }
+}
+
 pub(crate) struct ManualRelaySettings {
     fingerprint: [u8; 32],
     saved: Mutex<Option<Vec<String>>>,
@@ -36,18 +57,21 @@ impl ManualRelaySettings {
         db: &Database,
         prepare: P,
         publish: F,
-    ) -> ResultType<()>
+    ) -> Result<(), ManualRelayUpdateError>
     where
         P: std::future::Future<Output = ResultType<Vec<String>>>,
         F: FnOnce(Vec<String>) -> ResultType<()>,
     {
         let mut saved = self.saved.lock().await;
-        let servers = prepare.await?;
+        let servers = prepare
+            .await
+            .map_err(|_| ManualRelayUpdateError::ValidationFailed)?;
         if saved.as_ref() != Some(&servers) {
             db.save_manual_relay_settings(&self.fingerprint, &servers)
-                .await?;
+                .await
+                .map_err(|_| ManualRelayUpdateError::SaveUnconfirmed)?;
             *saved = Some(servers.clone());
         }
-        publish(servers)
+        publish(servers).map_err(|_| ManualRelayUpdateError::SavedApplicationUnconfirmed)
     }
 }

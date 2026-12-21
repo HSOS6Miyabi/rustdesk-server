@@ -1775,11 +1775,11 @@ impl RendezvousServer {
                             tokio::task::spawn_blocking(move || get_servers(&raw, "relay-servers"))
                                 .await.map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration not validated"))
                         };
-                        if settings.save_and_publish(&self.pm.db, prepare, |servers| {
+                        if let Err(error) = settings.save_and_publish(&self.pm.db, prepare, |servers| {
                             self.tx.send(Data::ManualRelayServers(servers))
                                 .map_err(|_| hbb_common::anyhow::anyhow!("manual relay configuration not applied"))
-                        }).await.is_err() {
-                            res = "Manual relay configuration was not confirmed applied\n".to_owned();
+                        }).await {
+                            res = error.message().to_owned();
                         }
                     } else {
                         self.tx.send(Data::RelayServers0(rs.to_owned())).ok();

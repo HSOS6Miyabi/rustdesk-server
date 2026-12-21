@@ -89,8 +89,13 @@ For a dedicated single-writer hbbs registry in non-managed mode, an existing
 administrator's accepted manual relay list is saved to ordinary PostgreSQL before
 it is published to the signal loop. It uses the existing list validation and
 administrator boundary, not a new endpoint. The same saved list is idempotent
-(no extra database call); a database failure is reported without publishing a
-new runtime list. At startup the override is considered only for the same
+(no extra database call); validation failure or unconfirmed database save is
+reported without publishing a new runtime list in this process. If a database
+commit response is lost, the durable value is uncertain; do not assume rollback.
+A confirmed save followed by failure to enqueue is reported separately as
+saved but application unconfirmed. The now-durable list may take effect on the
+next normal startup; enqueue success is not a claim of synchronous application.
+At startup the override is considered only for the same
 fingerprint of the explicit startup relay configuration. A changed startup
 configuration wins and retires the old override; returning to the prior
 configuration does not unexpectedly resurrect it. If a saved list no longer

@@ -300,7 +300,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the disposable Unix-only TimescaleDB registry fixture"]
     async fn manual_relay_configuration_native_restart_and_failure() {
-        use crate::manual_relay::ManualRelaySettings;
+        use crate::manual_relay::{ManualRelaySettings, ManualRelayUpdateError};
         let path = std::env::var("DB_UNIX_SOCKET_DIR").unwrap();
         assert!(path.starts_with("/run/rd-peer-registry."));
         let url = "postgres://rustdesk:test-only-password@localhost:55433/rustdesk_gate_unix";
@@ -361,14 +361,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(applied.len(), 2);
-        assert!(manual
-            .save_and_publish(
+        assert_eq!(
+            manual.save_and_publish(
+                &db,
+                std::future::ready(Err(hbb_common::anyhow::anyhow!("synthetic validation failure"))),
+                |_| { panic!("invalid configuration was published") }
+            ).await,
+            Err(ManualRelayUpdateError::ValidationFailed)
+        );
+        assert_eq!(
+            manual.save_and_publish(
                 &db,
                 std::future::ready(Ok(vec!["synthetic-different".into()])),
                 |_| { panic!("failed configuration was published") }
-            )
-            .await
-            .is_err());
+            ).await,
+            Err(ManualRelayUpdateError::SaveUnconfirmed)
+        );
         assert_eq!(manual.saved().await, Some(initial.clone()));
         assert!(ManualRelaySettings::load(&db, true, "fixture-boot-b")
             .await
@@ -398,7 +406,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(same.saved().await, Some(initial));
+        assert_eq!(same.saved().await, Some(initial.clone()));
         let same_xmin: String = sqlx::query_scalar(
             "SELECT xmin::text FROM rustdesk_registry.manual_relay_settings WHERE singleton",
         )
@@ -406,6 +414,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(row_xmin, same_xmin);
+        // A confirmed database commit followed by a closed application queue does
+        // not update the running selection, but is durable for the next startup.
+        let committed = vec!["synthetic-committed-list".to_owned()];
+        let error = same.save_and_publish(
+            &reopened,
+            std::future::ready(Ok(committed.clone())),
+            |_| Err(hbb_common::anyhow::anyhow!("synthetic queue closed")),
+        ).await.unwrap_err();
+        assert_eq!(error, ManualRelayUpdateError::SavedApplicationUnconfirmed);
+        assert_eq!(error.message(), "Manual relay configuration saved; application was not confirmed\n");
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.last(), Some(&initial));
+        assert_eq!(same.saved().await, Some(committed.clone()));
+        let next_start = super::Database::new(url).await.unwrap();
+        assert_eq!(ManualRelaySettings::load(&next_start, false, "fixture-boot-a").await.unwrap().unwrap().saved().await, Some(committed));
+        println!("synthetic committed value with failed application is distinctly reported and restored at next startup");
         let changed = ManualRelaySettings::load(&reopened, false, "fixture-boot-b")
             .await
             .unwrap()
